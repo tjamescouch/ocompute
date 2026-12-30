@@ -4,9 +4,9 @@ import random
 import numpy as np
 
 from ocompute import ir
-from ocompute.ir import f32, f64, fixed, gf, i32, u1, u32, u64
+from ocompute.ir import f32, f64, fixed, gf, i32, i64, u1, u32, u64
 
-CARRIERS = [f32, f64, i32, u32, u64, u1, gf(2), gf(7), gf(65521), gf(2147483647), fixed(6, 10), fixed(16, 16)]
+CARRIERS = [f32, f64, i32, i64, u32, u64, u1, gf(2), gf(7), gf(65521), gf(2147483647), fixed(6, 10), fixed(16, 16)]
 
 
 def sample(rng, d, shape):
@@ -20,6 +20,12 @@ def sample(rng, d, shape):
         return rng.integers(-(1 << (d.bits - 1)), 1 << (d.bits - 1), shape).astype(np.int32)
     info = np.iinfo(d.storage)
     return rng.integers(info.min, info.max, shape, dtype=d.storage, endpoint=True)
+
+
+def hostile(rng, d, shape):
+    """Reals from the corners: NaN, infinities, signed zeros, the very large and small."""
+    top = float(np.finfo(d.storage).max)
+    return rng.choice([np.nan, np.inf, -np.inf, 0.0, -0.0, 1.0, -2.5, 3.0, top, -top / 2, 1e-3], shape, p=[0.1] * 3 + [0.0875] * 8).astype(d.storage)
 
 
 def random_graph(seed: int, d: ir.DType, size: int = 14):

@@ -22,4 +22,6 @@ Hardware-neutral, domain-polymorphic intermediate representation capturing *what
 
 ## Invariants
 - Semantic equivalence: two graphs with identical canonical hashes denote the same mathematical function for a given carrier domain.
+- NaN, overflow in casts, and integer wrap-around have one meaning, given in the README, on every backend. [partial: a browser may assume that NaN never arises in arithmetic]
+- A graph received from elsewhere is refused unless each node has the carrier and shape its operation gives.
 - No hardware placement, device pointers, or transport details exist inside IR nodes.

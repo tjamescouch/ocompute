@@ -19,6 +19,7 @@ Tiered just-in-time compiler that specializes canonical IR graphs at runtime for
 - **depends on:** [ir](ir.md) and target toolchain compilers exposed by [backends](backends.md).
 
 ## Invariants
+- The cache is bounded and drops what was used least recently.
 - Cache hits bypass recompilation completely in O(1) lookup by `(ir_hash, target_arch, shape_signature, precision)`.
 - Tier-2 FPGA bitstream promotion never blocks Tier-1 execution and only replaces Tier-1 after bit-exact equivalence passes on test vectors.
 - Compilation failures on an accelerator target surface cleanly so [fabric-router](fabric-router.md) can fall back to an alternate compatible backend without crashing user code.

@@ -12,7 +12,7 @@
 
 ## Thermal, Memory & Cost Guardrails
 - **Thermal & memory admission:** Local dispatches must respect node headroom (CPU load, GPU/MPS memory pressure, thermal throttling state, and disk free space) rather than overloading host machines. [partial: reads CPU load, memory, disk and thermal limits; not GPU memory pressure]
-- **Spend & credit budgets:** Cloud/Colab and paid compute backends must enforce explicit per-run and per-session compute-unit / time budgets with automatic teardown on completion or idle timeout.
+- **Spend & credit budgets:** Cloud/Colab and paid compute backends must enforce explicit per-run and per-session compute-unit / time budgets with automatic teardown on completion, idle timeout, or the end of the process, however it ends. [partial: nothing tears down if the host itself stops]
 - **Exclusive hardware locking:** Non-shareable physical devices (such as USB/JTAG-attached FPGAs) must be protected by atomic exclusive locks so concurrent jobs never collide on serial or DMA channels.
 
 ## Dependencies & Compatibility

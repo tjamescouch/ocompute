@@ -10,6 +10,7 @@ import tempfile
 import numpy as np
 
 SHIM = """#include <cmath>
+typedef unsigned long ulong;  // as glibc has it, so the kernels must not redefine it
 #define __global__
 #define __device__
 #define __fake_grid 1

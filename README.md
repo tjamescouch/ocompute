@@ -1,8 +1,11 @@
 # ocompute
 
-> **⚠️ Experimental Software:** Early-stage architecture and [OWL](https://github.com/tjamescouch/owl) specification under active design. APIs, intermediate representations, and backend contracts may change without notice.
+**Write a numeric function once, run it on whatever hardware you have, and get told how far to trust the answer.**
 
-**Omni-compilation and heterogeneous compute dispatch wrapped in a Selection Calculus (`sel`) Witness monad.**
+![The same Game of Life board computed on a CPU, on Metal and in a browser ring, each marked AGREE, beside a deliberately broken target marked DISAGREE with its wrong patch in red](docs/life.png)
+
+*A real run of [examples/life.py](examples/life.py) on an M3 Ultra, 30 December 2026. The browser panel is headless Chrome
+on the same machine. The small patch in the last panel was flipped on purpose, and the check caught it.*
 
 ```python
 import numpy as np
@@ -16,7 +19,7 @@ F = oc.gf(2147483647)
 r = np.random.default_rng(0)
 a, b = (oc.array(r.integers(0, 2147483647, (512, 512)), F) for _ in "ab")
 
-w = f.on("metal")(a, b).verify("cpu")   # same function, another target, then a second opinion
+w = f.on("metal")(a, b).verify()        # run it on Metal, then ask an independent referee
 w.value                                 # the answer
 print(w)                                # where it ran, how long it took, how far to trust it
 ```
@@ -36,7 +39,7 @@ The function never says where it runs. `f.on(...)` does:
 ## What is checked
 
 Each target is compared with a plain numpy interpreter that shares no code with the kernel emitter, on
-random programs over 13 carriers: `f16 f32 f64 i32 u32 u64 u1`, four `GF(p)` and two fixed-point formats.
+random programs over 14 carriers: `f16 f32 f64 i32 i64 u32 u64 u1`, four `GF(p)` and two fixed-point formats.
 
 | Target | How it was checked | Status |
 |---|---|---|
@@ -47,7 +50,7 @@ random programs over 13 carriers: `f16 f32 f64 i32 u32 u64 u1`, four `GF(p)` and
 | Browser ring | random programs in headless Chrome, 3 peers, WebGPU and JavaScript; a tab killed mid-job | works on one machine |
 | CUDA | the emitted CUDA C run on a CPU through a stand-in for CuPy | **never run on an NVIDIA GPU** |
 | LAN node | the worker over a local pipe; the SSH command and address rules | **never run against another machine** |
-| Cloud | budgets, idle teardown and refusals, with a local worker | **never run against a paid machine** |
+| Cloud | budgets, refusals, and teardown when idle, on exit, on a crash and on `kill -9`, with a local worker | **never run against a paid machine** |
 | `.sel` through [sel2metal](https://github.com/tjamescouch/sel2metal) | random real-valued programs on its CPU and df64 Metal targets | works |
 
 The checks are themselves checked. The tests plant faults (a wrong modulus in the emitter, a flipped bit in
@@ -59,7 +62,7 @@ Kernel times on an M3 Ultra, second run, including copies to and from the GPU:
 | | CPU | Metal |
 |---|---|---|
 | matrix product over GF(2³¹−1), 512² | 15 ms | 1.5 ms |
-| min-plus product, 512² | 5.9 ms | 1.1 ms |
+| min-plus product, 512², `f32` | 12 ms | 0.7 ms |
 | Game of Life, 2048², 64 steps, bit-packed | 11 ms | 2.0 ms |
 | sum of squares, 8M `f32` | 0.7 ms | 3.7 ms |
 
@@ -79,7 +82,19 @@ FPGA, Chrome for a ring, `sel2metal` on `PATH` or in `$SEL2METAL`.
 `AGREE` only when a check covers every stage, and `DISAGREE` if any check failed. Plain `verify()` asks the
 numpy interpreter, the most independent referee; CPU, Metal, CUDA and the ring share one kernel emitter. A polynomial program over
 `GF(p)` is also tried at random points; a wrong polynomial of no greater degree `d` slips past `K` of them
-with probability at most `(d/p)^K`.
+with probability at most `(d/p)^K`. That step is skipped when either side is a rented machine, since it means more paid runs.
+
+Exact carriers must match to the last bit. Each real is held to what rounding could do to it, worked out from the program. Where
+rounding alone could tip a result either way (a comparison at a tie, say) the check says `UNDECIDED` and the answer stays
+`UNVERIFIED`. A target that the interpreter proves wrong is not used for that program again in the same process.
+
+**Numbers.** The same rules hold on every target, and they are numpy's where numpy has one.
+
+- `==` and `!=` are traced like `<`. Python `if` on a traced value is an error; use `oc.where`.
+- numpy's `int64` is `i64`, a full 64 bits. Metal, CPU, CUDA and the FPGA have it; browsers do not. It does not mix with `i32` unless you cast.
+- A comparison with NaN is false, except `!=`. `min` and `max` give NaN if any operand is NaN, and `argmin` and `argmax` give the first one.
+- A real cast to an integer or fixed-point carrier goes to the nearest value that fits, and NaN goes to 0. Integer casts wrap.
+- WebGPU lets a browser assume that NaN and infinity never happen. Tests, `min`, `max` and casts here look at the bits instead, but arithmetic is up to the browser.
 
 **Browser ring.** `print(oc.browser_ring())`, then open that address in a few tabs. The local server only
 introduces the tabs and feeds the first one; tensors between stages go from tab to tab. Pass
@@ -91,13 +106,17 @@ as `lan-<name>`, over SSH with its pinned host keys. `ocompute` must be installe
 
 **Rented machines.** `oc.runtime().register(oc.CloudBackend("mycloud", ["ssh", "gpu-host", "python3 -m ocompute.worker"], rate=1.5, session_budget=5))`.
 The meter starts with the first run and stops at a budget or after five idle minutes. Pass `teardown=[...]`
-to run your provider's stop command; without it, only the connection is closed.
+to run your provider's stop command; without it, only the connection is closed. A small separate process runs it, so it
+happens even if your script crashes or is killed. **It cannot run if the computer itself loses power, sleeps or loses its network**, so
+set a spending limit with the provider too. A failed teardown is reported on stderr and not retried.
 
 **`.sel` programs.** `oc.sel.run(source, data, via="metal-df64")` returns a Witness holding the solver's
 evidence, `oc.sel.compare(source)` runs one program on every target, and `oc.sel.build_rtl(...)` hands it to
 [sel2rtl](https://github.com/tjamescouch/sel2rtl).
 
-**Derivatives.** `oc.derivative(fn)` is exact over any carrier, finite fields included.
+**Derivatives.** `oc.derivative(fn)` differentiates programs made of `+ - * @`, integer powers, sums and slices. The result is exact
+over `GF(p)` and the integers, rounded over floats, and rounded down at each product over fixed point. Division, `exp`, `tanh`
+and the like are refused.
 
 **FPGA.** See [boards/icesugar-pro](boards/icesugar-pro/README.md).
 
@@ -111,7 +130,7 @@ Tests for tools you do not have are skipped.
 
 ## Specification
 
-See [owl/product.md](owl/product.md) for the full declarative OWL specification. Lines tagged `[partial: …]` or `[not-implemented: …]` say what is still missing:
+Version 0.1: names may still change. See [owl/product.md](owl/product.md) for the full declarative [OWL](https://github.com/tjamescouch/owl) specification. Lines tagged `[partial: …]` or `[not-implemented: …]` say what is still missing:
 
 - **Components:**
   - [ir](owl/components/ir.md) — Domain-polymorphic compute & algebraic intermediate representation

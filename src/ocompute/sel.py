@@ -102,13 +102,13 @@ def emit(g: Graph) -> tuple[str, dict[str, np.ndarray], list[str]]:
             if n.attr("reducer") not in _FOLD:
                 raise Unsupported(f"sel has no {n.attr('reducer')} reduction")
             bound = ", ".join(f"r{j}: 0..{a[0].shape[j] - 1}" for j in axes)
-            e = f"{_FOLD[n.attr('reducer')]}[{bound}] {at(a[0], full)}"
+            e = _fold(n.attr("reducer"), bound, at(a[0], full))
         elif op == "contract":
             plus, times = SEMIRINGS[n.attr("semiring")]
             if plus not in _FOLD:
                 raise Unsupported(f"sel has no {n.attr('semiring')} product")
             x, y = at(a[0], [ix[0], "k"]), at(a[1], ["k", ix[1]])
-            e = f"{_FOLD[plus]}[k: 0..{a[0].shape[1] - 1}] ({_scalar(times, n, [x, y])})"
+            e = _fold(plus, f"k: 0..{a[0].shape[1] - 1}", f"({_scalar(times, n, [x, y])})")
         else:
             raise Unsupported(f"no .sel form for {op}")
         head = name + (f"[{', '.join(f'{i}: 0..{s - 1}' for i, s in zip(ix, n.shape))}]" if ix else "")
@@ -120,11 +120,19 @@ def emit(g: Graph) -> tuple[str, dict[str, np.ndarray], list[str]]:
     return "\n".join(lines) + "\n", data, outs
 
 
+def _fold(op, bound, x) -> str:
+    e = f"{_FOLD[op]}[{bound}] {x}"
+    if op not in ("min", "max"):
+        return e
+    # sel's own min and max may pass over a NaN; a sum never does.
+    return f"select((+[{bound}] (1 - ({x} <= {x}))) > 0.5, (+[{bound}] {x}), ({e}))"
+
+
 def _scalar(op, n, a) -> str:
     if op in ("add", "sub", "mul", "div"):
         return f"{a[0]} {dict(add='+', sub='-', mul='*', div='/')[op]} {a[1]}"
     if op in ("min", "max"):
-        return f"{op}({a[0]}, {a[1]})"
+        return f"select(({a[0]} <= {a[1]}) + ({a[1]} < {a[0]}) > 0.5, {op}({a[0]}, {a[1]}), {a[0]} + {a[1]})"
     if op in UNARY_REAL or op == "abs":
         return f"{op}({a[0]})"
     if op == "neg":
@@ -138,7 +146,7 @@ def _scalar(op, n, a) -> str:
     if op == "lt":
         return f"({a[0]} < {a[1]})"
     if op == "eq":
-        return f"(abs({a[0]} - {a[1]}) <= 0)"
+        return f"({a[0]} <= {a[1]}) * ({a[1]} <= {a[0]})"
     return {"and": lambda: f"{a[0]} * {a[1]}", "or": lambda: f"max({a[0]}, {a[1]})",
             "xor": lambda: f"abs({a[0]} - {a[1]})", "not": lambda: f"1 - {a[0]}"}[op]()
 

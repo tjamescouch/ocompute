@@ -43,6 +43,8 @@ def serve(fin, fout, rt: Runtime) -> None:
             want = [(d.storage, s) for d, s in g.inputs]
             if [(a.dtype, a.shape) for a in arrays] != want:
                 raise IRError("the inputs do not match the graph")
+            if not all(d.holds(a) for a, (d, _) in zip(arrays, g.inputs)):
+                raise IRError("an input holds a value that its carrier does not have")
             target = head.get("target")
             t0 = time.perf_counter()
             outs, (rec,) = rt.run_encoded(g, arrays, Policy((target,) if target else ()))

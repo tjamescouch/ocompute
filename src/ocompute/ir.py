@@ -61,6 +61,8 @@ class DType:
     def encode(self, value) -> np.ndarray:
         """A host array in this carrier's storage; refuses lossy conversion."""
         a = np.asarray(value)
+        if a.dtype.kind not in "biuf":
+            raise IRError(f"{self} cannot hold a value of type {type(value).__name__ if a.dtype.kind == 'O' else a.dtype}")
         if self.kind == "bool":
             if a.dtype != bool and not np.isin(a, (0, 1)).all():
                 raise IRError("u1 input holds values other than 0 and 1")
@@ -83,6 +85,17 @@ class DType:
                 raise IRError(f"input does not fit in {self}")
         return a.astype(self.storage)
 
+    def holds(self, a: np.ndarray) -> bool:
+        """Whether every storage word in `a` is a value of this carrier."""
+        if self.kind == "bool":
+            return bool((a <= 1).all())
+        if self.kind == "gf":
+            return bool((a < self.param).all())
+        if self.kind == "fixed":
+            top = 1 << (self.bits - 1)
+            return bool(((a >= -top) & (a < top)).all())
+        return True
+
     def decode(self, a: np.ndarray) -> np.ndarray:
         """The value a caller sees: bools for u1, reals for fixed point."""
         if self.kind == "bool":
@@ -93,7 +106,7 @@ class DType:
 
 
 f16, f32, f64 = (DType("float", b) for b in (16, 32, 64))
-i32, u32, u64 = DType("int", 32), DType("uint", 32), DType("uint", 64)
+i32, i64, u32, u64 = DType("int", 32), DType("int", 64), DType("uint", 32), DType("uint", 64)
 u1 = DType("bool", 1)
 
 
@@ -134,7 +147,7 @@ def fixed(m: int, n: int) -> DType:
 
 
 def dtype_of(name: str) -> DType:
-    for d in (f16, f32, f64, i32, u32, u64, u1):
+    for d in (f16, f32, f64, i32, i64, u32, u64, u1):
         if d.name == name:
             return d
     if name.startswith("gf("):
@@ -146,7 +159,7 @@ def dtype_of(name: str) -> DType:
 
 
 def infer_dtype(a: np.ndarray) -> DType:
-    table = {"f2": f16, "f4": f32, "f8": f64, "i4": i32, "i8": i32, "u4": u32, "u8": u64, "b1": u1}
+    table = {"f2": f16, "f4": f32, "f8": f64, "i4": i32, "i8": i64, "u4": u32, "u8": u64, "b1": u1}
     key = a.dtype.str[1:]
     if key not in table:
         raise IRError(f"no carrier for numpy dtype {a.dtype}; pass oc.array(x, dtype)")
@@ -258,8 +271,12 @@ class Node:
     def __rshift__(self, n): return unary("shr", self, n=int(n))
     def __lt__(self, o): return binary("lt", self, o)
     def __gt__(self, o): return binary("lt", o, self)
-    def __le__(self, o): return ~binary("lt", o, self)
-    def __ge__(self, o): return ~binary("lt", self, o)
+    def __le__(self, o): return _at_most(self, o)
+    def __ge__(self, o): return _at_most(o, self)
+    def __eq__(self, o): return binary("eq", self, o)
+    def __ne__(self, o): return ~binary("eq", self, o)
+    __hash__ = object.__hash__  # nodes are told apart by identity here, by content in `hash`
+
     def sum(self, axis=None) -> "Node":
         return reduce("add", self, axis)
 
@@ -386,6 +403,12 @@ def binary(op: str, a, b) -> Node:
     return _mk(op, (a, b), out, a.shape)
 
 
+def _at_most(a, b) -> Node:
+    """a <= b. Not `~(b < a)` on reals, where NaN is neither above nor below."""
+    a, b = _lift(a, b)
+    return binary("lt", a, b) | binary("eq", a, b) if a.dtype.kind == "float" else ~binary("lt", b, a)
+
+
 def divide(a, b) -> Node:
     a, b = _lift(a, b)
     if a.dtype.kind == "gf":
@@ -504,7 +527,7 @@ def _index(a: Node, idx) -> Node:
         raise IRError("too many indices")
     idx = idx + (slice(None),) * (a.ndim - len(idx))
     if any(isinstance(i, Node) for i in idx):
-        if not isinstance(idx[0], Node) or any(i != slice(None) for i in idx[1:]):
+        if not isinstance(idx[0], Node) or any(not isinstance(i, slice) or i != slice(None) for i in idx[1:]):
             raise IRError("a traced index is supported on the first axis only; use oc.take")
         return take(a, idx[0], 0)
     starts, steps, shape, keep = [], [], [], []
@@ -526,10 +549,12 @@ def _index(a: Node, idx) -> Node:
 
 def take(a: Node, i, axis: int = 0) -> Node:
     """a[i] along `axis`, i traced; indices are clamped into range."""
-    i = const(i, i32)
-    if i.dtype != i32:
-        raise IRError(f"take: indices must be i32, got {i.dtype}")
     axis = _axis(a, axis)
+    i = const(i)
+    if i.dtype == i64:  # clamped first, so that narrowing loses nothing
+        i = cast(binary("max", binary("min", i, a.shape[axis] - 1), 0), i32)
+    if i.dtype != i32:
+        raise IRError(f"take: indices must be i32 or i64, got {i.dtype}")
     return _mk("take", (a, i), a.dtype, a.shape[:axis] + i.shape + a.shape[axis + 1:], axis=axis)
 
 
@@ -734,7 +759,12 @@ class Graph:
 
     @staticmethod
     def from_json(text: str, expect_hash: str | None = None) -> "Graph":
-        g = _graph_from(json.loads(text))
+        try:
+            g = _graph_from(json.loads(text))
+        except IRError:
+            raise
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError, RecursionError) as e:
+            raise IRError(f"not a graph: {type(e).__name__}: {e}"[:300]) from None
         if expect_hash and g.hash != expect_hash:
             raise IRError("the graph received is not the graph sent: hashes differ")
         return g
@@ -799,19 +829,110 @@ def _graph_obj(g: Graph) -> dict:
     return {"inputs": [[d.name, s] for d, s in g.inputs], "nodes": nodes, "outputs": [index[o.hash] for o in g.outputs]}
 
 
+_ATTRS = {"input": {"index"}, "shl": {"n"}, "shr": {"n"}, "transpose": {"perm"}, "roll": {"shift", "axis"}, "slice": {"starts", "steps"}, "concat": {"axis"},
+          "take": {"axis"}, "reduce": {"reducer", "axes"}, "argmin": {"axis"}, "argmax": {"axis"}, "contract": {"semiring"}, "loop": {"steps", "carry"},
+          "proj": {"index"}}
+_ARITY = {**dict.fromkeys(UNARY | VIEWS - {"concat"} | {"reduce", "argmin", "argmax", "proj"}, 1), **dict.fromkeys(BINARY | {"take", "contract"}, 2),
+          "select": 3, "input": 0, "const": 0}
+
+
+def _well_typed(n: Node, inputs) -> bool:
+    """Whether the carrier and shape a node claims are what its operation gives.
+
+    Kernels index memory by these, so a graph from outside is held to them.
+    """
+    op, d, a, at = n.op, n.dtype, n.args, dict(n.attrs)
+    whole = lambda v, lo, hi: type(v) is int and lo <= v < hi  # noqa: E731
+    row = lambda v, k: isinstance(v, tuple) and len(v) == k and all(type(x) is int for x in v)  # noqa: E731
+    if set(at) != _ATTRS.get(op, set()) or len(a) != _ARITY.get(op, len(a)) or not all(whole(s, 1, 2**63) for s in n.shape):
+        return False
+    if (n.data is not None) != (op == "const") or (n.body is not None) != (op == "loop"):
+        return False
+    is_ = lambda dtype, shape: d == dtype and n.shape == tuple(shape)  # noqa: E731
+    x = a[0] if a else None
+    if op == "input":
+        return whole(at["index"], 0, len(inputs)) and is_(*inputs[at["index"]])
+    if op == "const":
+        return d.holds(n.data)
+    if op == "cast":
+        kinds = {x.dtype.kind, d.kind}
+        return n.shape == x.shape and x.dtype != d and kinds != {"fixed", "gf"} and not (d.kind == "gf" and x.dtype.kind not in ("int", "uint", "bool"))
+    if op == "select":
+        return x.dtype == u1 and x.shape == n.shape and all(is_(y.dtype, y.shape) for y in a[1:])
+    if op in ELEMENTWISE:
+        if op not in _OPS_BY_KIND[x.dtype.kind] or any(y.dtype != x.dtype or y.shape != n.shape for y in a):
+            return False
+        return d == (u1 if op in ("eq", "lt") else x.dtype) and (op not in ("shl", "shr") or whole(at["n"], 0, d.bits))
+    if op == "broadcast":
+        return d == x.dtype and np.broadcast_shapes(x.shape, n.shape) == n.shape
+    if op == "reshape":
+        return d == x.dtype and n.size == x.size
+    if op == "transpose":
+        p = at["perm"]
+        return row(p, x.ndim) and sorted(p) == list(range(x.ndim)) and is_(x.dtype, [x.shape[i] for i in p])
+    if op == "slice":
+        lo, st = at["starts"], at["steps"]
+        return (row(lo, x.ndim) and row(st, x.ndim) and d == x.dtype and n.ndim == x.ndim
+                and all(s >= 0 and t >= 1 and s + t * (k - 1) < m for s, t, k, m in zip(lo, st, n.shape, x.shape)))
+    if op == "loop":
+        k = at["carry"]
+        if not (whole(k, 1, len(a) + 1) and whole(at["steps"], 1, 2**31)):
+            return False
+        state = [(y.dtype, y.shape) for y in a[:k]]
+        want = [(i32, ()), *[(y.dtype, y.shape) for y in a]]
+        return list(n.body.inputs) == want and [(o.dtype, o.shape) for o in n.body.outputs] == state and is_(*state[0])
+    if op == "proj":
+        return x.op == "loop" and whole(at["index"], 0, x.attr("carry")) and is_(x.args[at["index"]].dtype, x.args[at["index"]].shape)
+    if op == "contract":
+        y = a[1]
+        return (at["semiring"] in SEMIRINGS and {*SEMIRINGS[at["semiring"]]} <= _OPS_BY_KIND[d.kind] and x.dtype == y.dtype and x.ndim == y.ndim == 2
+                and x.shape[1] == y.shape[0] and is_(x.dtype, (x.shape[0], y.shape[1])))
+    if op == "reduce":
+        ax = at["axes"]
+        return (at["reducer"] in REDUCERS & _OPS_BY_KIND[d.kind] and isinstance(ax, tuple) and len(ax) > 0 and all(whole(i, 0, x.ndim) for i in ax)
+                and list(ax) == sorted(set(ax)) and is_(x.dtype, [s for i, s in enumerate(x.shape) if i not in ax]))
+    ax = at["axis"]  # what is left acts along one axis
+    if not a or not whole(ax, 0, x.ndim):
+        return False
+    before, after = x.shape[:ax], x.shape[ax + 1:]
+    if op == "roll":
+        return whole(at["shift"], 0, x.shape[ax]) and is_(x.dtype, x.shape)
+    if op == "concat":
+        same = all(y.dtype == x.dtype and y.ndim == x.ndim and y.shape[:ax] == before and y.shape[ax + 1:] == after for y in a)
+        return same and is_(x.dtype, (*before, sum(y.shape[ax] for y in a), *after))
+    if op == "take":
+        return a[1].dtype == i32 and is_(x.dtype, (*before, *a[1].shape, *after))
+    return "lt" in _OPS_BY_KIND[x.dtype.kind] and is_(i32, (*before, *after))  # argmin, argmax
+
+
 def _graph_from(obj: dict) -> Graph:
     nodes: list[Node] = []
     tup = lambda v: tuple(v) if isinstance(v, list) else v  # noqa: E731
     known = ELEMENTWISE | VIEWS | {"input", "const", "take", "reduce", "argmin", "argmax", "contract", "loop", "proj"}
-    for o in obj["nodes"]:
+    inputs = tuple((dtype_of(d), tuple(s)) for d, s in obj["inputs"])
+    if not all(type(k) is int and k > 0 for _, s in inputs for k in s):
+        raise IRError("a graph input has an impossible shape")
+
+    def node(i) -> Node:
+        if type(i) is not int or not 0 <= i < len(nodes):
+            raise IRError(f"the graph refers to a node it has not defined: {i!r}")
+        return nodes[i]
+
+    for k, o in enumerate(obj["nodes"]):
         if o["op"] not in known:
             raise IRError(f"unknown op {o['op']!r}")
         d, shape = dtype_of(o["dtype"]), tuple(o["shape"])
+        if not all(type(s) is int and s > 0 for s in shape):
+            raise IRError(f"node {k}, {o['op']}: impossible shape")
         data = np.frombuffer(base64.b64decode(o["data"]), d.storage).reshape(shape) if "data" in o else None
-        body = _graph_from(o["body"]) if "body" in o else None
-        nodes.append(_mk(o["op"], [nodes[i] for i in o["args"]], d, shape, body=body, data=data,
-                         **{k: tup(v) for k, v in o["attrs"].items()}))
-    return Graph(tuple((dtype_of(d), tuple(s)) for d, s in obj["inputs"]), tuple(nodes[i] for i in obj["outputs"]))
+        n = Node(o["op"], tuple(node(i) for i in o["args"]), d, shape, tuple(sorted((key, tup(v)) for key, v in o["attrs"].items())), data,
+                 _graph_from(o["body"]) if "body" in o else None)
+        if not _well_typed(n, inputs):
+            raise IRError(f"node {k}, {n.op}: does not give {d}{list(shape)} from its arguments")
+        nodes.append(n)
+    if not obj["outputs"]:
+        raise IRError("the graph has no outputs")
+    return Graph(inputs, tuple(node(i) for i in obj["outputs"]))
 
 
 def trace(fn: Callable, sig: Sequence[tuple[DType, tuple[int, ...]]]) -> tuple[Graph, bool]:

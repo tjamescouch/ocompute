@@ -154,7 +154,7 @@ def test_a_wrong_answer_is_flagged_and_can_be_replaced(world, bend, x):
     w = f(x)
     assert w.verify().trust == "DISAGREE"
     assert not np.array_equal(w.value, good)
-    fixed = f(x).verify(on_disagree="reference")
+    fixed = w.verify(on_disagree="reference")  # not f(x): the target is quarantined now
     np.testing.assert_array_equal(fixed.value, good)
     assert fixed.trust == "DISAGREE"  # still said out loud
 
@@ -166,6 +166,7 @@ def test_random_points_catch_what_the_given_input_hides(world):
     v = w.verify()
     assert v.evidence[-1].detail["max_abs_err"] == 0 and v.trust == "DISAGREE"
     a.bend = lambda o: o
+    rt.jit.wrong.clear()  # mended
     d = w.verify(rounds=3).evidence[-1].detail
     assert d["false_agree_bound"] == pytest.approx((2 / 101) ** 3)
 

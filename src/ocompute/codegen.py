@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .ir import ELEMENTWISE, SEMIRINGS, UNARY_REAL, VIEWS, DType, Graph, IRError, Node, i32, transpose, u1
+from .ir import ELEMENTWISE, SEMIRINGS, UNARY_REAL, VIEWS, DType, Graph, IRError, Node, f32, f64, i32, transpose, u1
 
 
 class Unsupported(IRError):
@@ -70,9 +70,10 @@ class CLike:
 
     name = "c"
     max_buffers = 10**6
-    types = {"f16": "_Float16", "f32": "float", "f64": "double", "i32": "int", "u32": "uint", "u64": "ulong", "u1": "uint"}
+    types = {"f16": "_Float16", "f32": "float", "f64": "double", "i32": "int", "i64": "long", "u32": "uint", "u64": "ulong", "u1": "uint"}
     wide = "long"
     uwide = "ulong"
+    long_suffix = "l"
     transpose_rhs = True
     header = """#include <stdint.h>
 #include <math.h>
@@ -122,12 +123,22 @@ typedef unsigned int uint; typedef uint64_t ulong; typedef unsigned char uchar;
         v = int(v)
         if d.name == "u64":
             return f"{v}ul"
+        if d.name == "i64":
+            e = self.long_suffix
+            return f"(-9223372036854775807{e} - 1{e})" if v == -(2**63) else f"({v}{e})"
         if d.kind in ("int", "fixed"):
             return "(-2147483647 - 1)" if v == -(2**31) else f"({v})"
         return f"{v}u"
 
     def norm(self, d: DType, e: str) -> str:
         return e
+
+    def nan(self, x: str) -> str:
+        return f"({x} != {x})"
+
+    def compare(self, s: DType, sym: str, a: str, b: str) -> str:
+        """`a < b` or `a == b`, false when either is NaN."""
+        return f"({a} {sym} {b})"
 
     def imul(self, a, b):
         return f"({a} * {b})"
@@ -175,10 +186,14 @@ class CudaDialect(CLike):
     name = "cuda"
     max_buffers = 64
     transpose_rhs = False
+    types = {**CLike.types, "i64": "long long"}
     wide = "long long"
     uwide = "unsigned long long"
+    long_suffix = "ll"
     fn = "__device__ inline "
-    header = "typedef unsigned int uint; typedef unsigned long long ulong; typedef unsigned char uchar;\n"
+    # A host's own headers may already have `ulong` as another 64-bit type.
+    header = ("typedef unsigned int uint; typedef unsigned long long oc_ulong; typedef unsigned char uchar;\n"
+              "#define ulong oc_ulong\n")
 
     def supports(self, d):
         return d.name != "f16"
@@ -243,6 +258,14 @@ fn gf_inv(a0 : u32, p : u32) -> u32 {
     def convert(self, t, e):
         return f"{t}({e})"
 
+    def nan(self, x):
+        # WGSL lets a compiler assume there are no NaNs, so ask the bits.
+        return f"((bitcast<u32>({x}) & 0x7fffffffu) > 0x7f800000u)"
+
+    def compare(self, s, sym, a, b):
+        e = f"({a} {sym} {b})"
+        return f"({e} && !{self.nan(a)} && !{self.nan(b)})" if s.kind == "float" else e
+
     def load(self, d, b, i):
         return f"{b}[{i}]"
 
@@ -282,6 +305,8 @@ class JsDialect(WgslDialect):
 const gf_mul = (a, b, p) => { if (p <= 65536) return (a * b) % p; let r = 0; while (b) { if (b & 1) { r += a; if (r >= p) r -= p; } a += a; if (a >= p) a -= p; b >>>= 1; } return r; };
 const gf_inv = (a, p) => { let r = 1, e = p - 2; while (e > 0) { if (e & 1) r = gf_mul(r, a, p); a = gf_mul(a, a, p); e >>>= 1; } return r; };
 """
+
+    nan, compare = CLike.nan, CLike.compare
 
     def let(self, t, v, e):
         return f"const {v} = {e};"
@@ -358,7 +383,7 @@ class _Body:
 
     def fresh(self, prefix="v") -> str:
         self.count += 1
-        return f"{prefix}{self.count}"
+        return f"{prefix}_{self.count}"  # `i32` would hide a WGSL type
 
     def bind(self, t: str, e: str, prefix="v") -> str:
         for s in self.scopes:
@@ -494,11 +519,12 @@ class _Body:
         if op == "cast":
             return self.cast(s, d, a[0])
         if op in ("eq", "lt"):
-            return D.cond(f"{a[0]} {'==' if op == 'eq' else '<'} {a[1]}", D.literal(u1, 1), D.literal(u1, 0))
-        if op == "min":
-            return D.cond(f"{a[1]} < {a[0]}", a[1], a[0])
-        if op == "max":
-            return D.cond(f"{a[0]} < {a[1]}", a[1], a[0])
+            return D.cond(D.compare(s, "==" if op == "eq" else "<", a[0], a[1]), D.literal(u1, 1), D.literal(u1, 0))
+        if op in ("min", "max"):
+            second = D.compare(s, "<", *(a[::-1] if op == "min" else a))
+            if s.kind == "float":  # NaN wins, whichever side it is on
+                second = f"{second} || {D.nan(a[1])}"
+            return D.cond(second, a[1], a[0])
         if s.kind == "gf":
             p = D.literal(s, s.param)
             if op == "add":
@@ -519,6 +545,13 @@ class _Body:
             return f"q_wrap({e}, {64 - s.bits}u)"
         if op in UNARY_REAL:
             return D.math(op, d, a[0])
+        if d.kind == "int" and D.name in ("metal", "cuda") and op in ("add", "sub", "mul", "neg", "abs", "shl"):
+            # Signed overflow is undefined there, and compilers use that. Unsigned wraps.
+            t, u = D.type(d), D.uwide if d.bits == 64 else "uint"
+            x = [f"({u}){v}" for v in a]
+            e = {"add": lambda: f"{x[0]} + {x[1]}", "sub": lambda: f"{x[0]} - {x[1]}", "mul": lambda: f"{x[0]} * {x[1]}", "neg": lambda: f"({u})0 - {x[0]}",
+                 "abs": lambda: D.cond(f"{a[0]} < {D.literal(d, 0)}", f"({u})0 - {x[0]}", x[0]), "shl": lambda: f"{x[0]} << {self.s(n.attr('n'))}"}[op]()
+            return f"({t})({e})"
         if op == "neg":
             return D.norm(d, f"-{a[0]}")
         if op == "abs":
@@ -543,7 +576,8 @@ class _Body:
         D = self.D
         t = D.type(d)
         if d.kind == "bool":
-            return D.cond(f"{x} != {D.literal(s, 0)}", D.literal(u1, 1), D.literal(u1, 0))
+            some = f"{x} != {D.literal(s, 0)}" + (f" || {D.nan(x)}" if s.kind == "float" else "")
+            return D.cond(some, D.literal(u1, 1), D.literal(u1, 0))
         if d.kind == "gf":
             if s.kind != "int":
                 return D.convert(t, f"{x} % {D.literal(DType('uint', 64) if s.bits == 64 else d, d.param)}")
@@ -559,10 +593,24 @@ class _Body:
                 return f"q_wrap({e}, {64 - d.bits}u)"
             return f"({t})({x} < 0 ? -((-({w}){x}) >> {k}) : ({w}){x} >> {k})"
         if d.kind == "fixed":
-            scale = f"{float(1 << d.param)!r}{'' if s.name == 'f64' else 'f'}"
-            e = f"({D.wide})floor({x} * {scale})" if s.kind == "float" else f"(({D.wide}){x}) * {1 << d.param}"
+            if s.kind == "float":
+                r = f64 if s == f64 else f32
+                return self.saturate(r, d, self.bind(D.type(r), f"floor({x} * {D.literal(r, 1 << d.param)})"))
+            e = f"({D.wide})(({D.uwide}){x} * {1 << d.param}u)"
             return f"q_wrap({e}, {64 - d.bits}u)"
+        if s.kind == "float" and d.kind in ("int", "uint"):
+            if s.name == "f16":  # its own range stops short of the limits below
+                s, x = f32, self.bind(D.type(f32), D.convert(D.type(f32), x))
+            return self.saturate(s, d, x)
         return D.convert(t, x)
+
+    def saturate(self, s: DType, d: DType, x: str) -> str:
+        """Real `x` to the nearest word of `d`, toward zero; NaN to 0."""
+        D, n = self.D, d.bits - (d.kind != "uint")
+        lo = -(2**n) if d.kind != "uint" else 0
+        e = D.cond(D.nan(x), D.literal(d, 0), D.convert(D.type(d), x))
+        e = D.cond(f"{x} <= {D.literal(s, lo)}", D.literal(d, lo), e)
+        return D.cond(f"{x} >= {D.literal(s, 2**n)}", D.literal(d, 2**n - 1), e)
 
     def finish(self, d: DType, v: str) -> str:
         self.emit(self.D.store(d, "gid", v))
@@ -772,7 +820,10 @@ class _Lowering:
             b.emit(D.var(D.type(i32), where, D.literal(i32, 0)))
             b.open(D.forloop(r, b.s(1), b.s(a.shape[ax])))
             x = at(r)
-            b.emit(f"if ({x} {'<' if n.op == 'argmin' else '>'} {best}) {{ {best} = {x}; {where} = {D.convert(D.type(i32), r)}; }}")
+            better = D.compare(a.dtype, "<", *((x, best) if n.op == "argmin" else (best, x)))
+            if a.dtype.kind == "float":  # the first NaN is the answer, as in numpy
+                better = f"{better} || ({D.nan(x)} && !{D.nan(best)})"
+            b.emit(f"if ({better}) {{ {best} = {x}; {where} = {D.convert(D.type(i32), r)}; }}")
             b.close()
             return b, (i32, n.size, where)
 

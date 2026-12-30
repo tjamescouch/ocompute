@@ -35,6 +35,16 @@ def test_emit_is_plain_sel():
 
 
 @needs
+def test_nan_follows_the_same_rules():
+    b = sel.SelBackend("cpu")
+    x, y = np.array([np.nan, 1, np.inf, 2, -np.inf]), np.array([1, np.nan, np.inf, 5, 3])
+    rules = lambda x, y: (x <= y, x == y, x != y, oc.binary("min", x, y), oc.binary("max", x, y), x.min(), y.max(), x[2:].min(), oc.cast(x, oc.u1))  # noqa: E731
+    g, _ = oc.trace(rules, [(oc.f64, x.shape)] * 2)
+    for got, want in zip(b.execute(b.compile(g), [x, y]).outputs, evaluate(g, [x, y])):
+        np.testing.assert_array_equal(got, want)
+
+
+@needs
 @pytest.mark.parametrize("backend,seeds", [("cpu", range(40)), ("metal-df64", range(100, 108))])
 def test_matches_the_oracle(backend, seeds):
     b, ran = sel.SelBackend(backend), 0

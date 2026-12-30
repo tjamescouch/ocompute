@@ -58,7 +58,7 @@ class Record:
 @dataclass(frozen=True)
 class Evidence:
     kind: str
-    status: str  # AGREE | DISAGREE | CONVERGED | NOT-CONVERGED | CHECKED | NOTE
+    status: str  # AGREE | DISAGREE | UNDECIDED | SKIPPED | CONVERGED | NOT-CONVERGED | CHECKED | NOTE
     detail: dict
     covers: tuple[str, ...]  # record ids this speaks for
 
@@ -144,7 +144,8 @@ class Witness(Generic[T]):
 
     @property
     def notes(self) -> tuple[str, ...]:
-        return tuple(n for r in self.provenance for n in r.notes)
+        said = [n for r in self.provenance for n in r.notes] + [e.detail["note"] for e in self.evidence if "note" in e.detail]
+        return tuple(dict.fromkeys(said))
 
     def summary(self) -> str:
         v = self.value

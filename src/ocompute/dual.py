@@ -1,7 +1,10 @@
 """Dual numbers over any carrier: K[e]/(e^2), so also GF(p)[e]/(e^2).
 
-The derivative of a polynomial program is exact here, in a finite field too,
-where no difference quotient exists.
+This differentiates programs made of +, -, *, @, integer powers, sums, slices
+and transposes. Over GF(p) and the integers the derivative is exact, though no
+difference quotient exists there. Over floats it is as good as the rounding of
+the same operations, and over fixed point each product rounds down as usual.
+Division, exp, tanh and the like have no rule here yet, and are refused.
 """
 from __future__ import annotations
 
@@ -58,6 +61,18 @@ class Dual:
         for _ in range(n):
             out = out * self
         return out
+
+    # A comparison asks about the value alone.
+    def _val(self, o):
+        return o.val if isinstance(o, Dual) else o
+
+    def __eq__(self, o): return self.val == self._val(o)
+    def __ne__(self, o): return self.val != self._val(o)
+    def __lt__(self, o): return self.val < self._val(o)
+    def __gt__(self, o): return self.val > self._val(o)
+    def __le__(self, o): return self.val <= self._val(o)
+    def __ge__(self, o): return self.val >= self._val(o)
+    __hash__ = object.__hash__
 
     def __getitem__(self, i):
         return Dual(self.val[i], self.eps[i])

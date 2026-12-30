@@ -84,6 +84,14 @@ def test_a_ring_gives_the_oracle_answer_without_relaying(world, extra):
                 continue
             out, (rec,) = world.rt.run_encoded(g, x, "(browser-ring, peers=3, strict=true)")
             agree(out, evaluate(g, x))
+    n = np.array([np.nan, 1, 0.5, np.inf, 3e9, -7], np.float32)
+    m = np.array([1, np.nan, 0.5, -np.inf, np.nan, -8], np.float32)
+    rules = lambda x, y: (x <= y, x == y, x != y, oc.binary("min", x, y), oc.binary("max", x, y), x[2:].min(), x.min(), oc.arg_reduce("argmin", x), oc.arg_reduce("argmax", y),  # noqa: E731
+                          oc.cast(x, oc.i32), oc.cast(x, oc.u32), oc.cast(x, oc.u1))
+    g, _ = oc.trace(rules, [(oc.f32, n.shape)] * 2)
+    out, _ = world.rt.run_encoded(g, [n, m], "(browser-ring, strict=true)")
+    for a, b in zip(out, evaluate(g, [n, m])):
+        np.testing.assert_array_equal(a, b)
     w = oc.omnijit(slow, rt=world.rt, via="(browser-ring, peers=3, strict=true)")(*mats(64)).verify()
     assert w.trust == "AGREE" and dict(w.provenance[0].counters)["stages"] == 3
     assert "-ring-3peers" in w.provenance[0].label

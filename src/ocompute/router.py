@@ -27,6 +27,7 @@ class Policy:
     downcast: bool = False  # f64 may run at lower precision
     budget: float | None = None  # units, for off-LAN targets
     queue_s: float = 5.0
+    exclude: tuple[str, ...] = ()  # never these, not even as a fallback
 
     def opt(self, k, default=None):
         return dict(self.options).get(k, default)
@@ -64,6 +65,8 @@ def parse_via(text: "str | Policy | None") -> Policy:
     for flag in ("strict", "downcast"):
         if not isinstance(opts.get(flag, False), bool):
             raise IRError(f"via: {flag} is true or false")
+    if not isinstance(opts.get("verify", ""), str):
+        raise IRError("via: verify names a target")
     p = Policy(tuple(n for n in names if n != "auto"), head == "pipeline", verify=opts.pop("verify", None),
                strict=opts.pop("strict", False), downcast=opts.pop("downcast", False),
                budget=opts.pop("budget", None), queue_s=float(opts.pop("queue", 5.0)))
@@ -130,9 +133,10 @@ class Router:
                 raise OffLanError(f"via {name} sends data off the local network; give it a cap, as in {name}(budget=1)")
             named.append(b)
         rest = [] if p.strict and named else sorted(
-            (b for b in self.backends.values() if b not in named and (b.auto or (p.downcast and b.name == "metal-df64")) and not b.off_lan),
+            (b for b in self.backends.values() if b not in named and b.name not in p.exclude and (b.auto or (p.downcast and b.name == "metal-df64")) and not b.off_lan),
             key=lambda b: b.estimate(g))
         out = []
+        why += [f"{n}: may not be used here" for n in p.exclude]
         for b in [*named, *rest]:
             if no := self.forbids(b, g, p):
                 why.append(f"{b.name}: {no}")

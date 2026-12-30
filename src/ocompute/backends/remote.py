@@ -12,6 +12,7 @@ import queue
 import shlex
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -212,6 +213,26 @@ def lan_nodes(registry: pathlib.Path | str = REGISTRY, python: str = "python3") 
 
 # ---------------------------------------------------------------- rented machines
 
+TEARDOWN_S = 120
+# Waits until our end of the pipe closes, which the kernel does for us however
+# this process ends, then gives the machine back. In its own session, so that a
+# Ctrl-C or a closed terminal does not reach it.
+_KEEPER = f"""
+import json, signal, subprocess, sys
+for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
+    signal.signal(s, signal.SIG_IGN)
+name, command = json.loads(sys.stdin.buffer.readline())
+sys.stdin.buffer.read()
+try:
+    r = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout={TEARDOWN_S})
+    why = r.returncode and f"exit {{r.returncode}} {{r.stderr.decode(errors='replace').strip()[-300:]}}"
+except (OSError, subprocess.TimeoutExpired) as e:
+    why = type(e).__name__
+if why:
+    print(f"ocompute: the teardown of {{name}} failed ({{why}}). It may still be running, and costing money.", file=sys.stderr, flush=True)
+sys.exit(3 if why else 0)
+"""
+
 
 class CloudBackend(RemoteBackend):
     """A rented machine reached by a command you supply, e.g. SSH to a GPU host.
@@ -219,6 +240,10 @@ class CloudBackend(RemoteBackend):
     It costs `rate` units an hour from the moment the worker starts. A run needs
     `via name(budget=...)`; the session has its own cap. Reaching either cap,
     or `idle_s` without work, closes the worker and runs `teardown`.
+
+    `teardown` is run by a small process of its own, started before the worker,
+    so it runs too when this one exits, crashes or is killed. It cannot run if
+    this whole computer stops: set a limit at the provider as well.
     """
 
     off_lan = True
@@ -232,6 +257,7 @@ class CloudBackend(RemoteBackend):
         super().__init__(name, command, target=target)
         self.rate, self.session_budget, self.idle_s, self.teardown = rate, session_budget, idle_s, teardown
         self._spent, self._since, self._timer = 0.0, None, None
+        self._keeper: subprocess.Popen | None = None
 
     @property
     def spent(self) -> float:
@@ -242,6 +268,13 @@ class CloudBackend(RemoteBackend):
         if self._timer:
             self._timer.cancel()
             self._timer = None
+        if self.teardown and (self._keeper is None or self._keeper.poll() is not None):
+            try:
+                self._keeper = subprocess.Popen([sys.executable, "-I", "-c", _KEEPER], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
+                self._keeper.stdin.write(json.dumps([self.name, self.teardown]).encode() + b"\n")
+                self._keeper.stdin.flush()
+            except OSError as e:
+                raise BackendError(f"{self.name}: not started, as nothing could be set to tear it down: {e.strerror}") from None
         if self._since is None:
             self._since = time.monotonic()
 
@@ -293,5 +326,16 @@ class CloudBackend(RemoteBackend):
             if was:
                 self._spent, self._since = self.spent, None
             super().close()
-            if was and self.teardown:
-                subprocess.run(self.teardown, capture_output=True, timeout=120)
+            keeper, self._keeper = self._keeper, None
+            if keeper:
+                self._give_back(keeper)
+
+    def _give_back(self, keeper: subprocess.Popen):
+        if keeper.poll() is not None:  # something killed it, so start another
+            keeper = subprocess.Popen(keeper.args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
+            keeper.stdin.write(json.dumps([self.name, self.teardown]).encode() + b"\n")
+        try:
+            keeper.stdin.close()
+            keeper.wait(TEARDOWN_S + 10)
+        except (OSError, subprocess.TimeoutExpired):
+            print(f"ocompute: the teardown of {self.name} did not finish. It may still be running, and costing money.", file=sys.stderr)

@@ -6,6 +6,7 @@ then takes its place.
 """
 from __future__ import annotations
 
+import collections
 import concurrent.futures as cf
 import threading
 from dataclasses import dataclass, field
@@ -52,9 +53,13 @@ class _Entry:
 
 
 class Jit:
-    def __init__(self, hot_after: int = 8):
-        self.hot_after = hot_after
-        self.entries: dict[Key, _Entry] = {}
+    def __init__(self, hot_after: int = 8, max_entries: int = 256):
+        self.hot_after, self.max_entries = hot_after, max_entries
+        self.entries: collections.OrderedDict[Key, _Entry] = collections.OrderedDict()  # least recently used first
+        # What was learned about a program on a target outlives its artifact.
+        self.wrong: dict[tuple[str, str], str] = {}
+        self.suspects: dict[tuple[str, str], str] = {}
+        self.no_tier2: set[tuple[str, str]] = set()
         self.guard = threading.Lock()
         self.pool = cf.ThreadPoolExecutor(1, thread_name_prefix="ocompute-tier2")
         self.pending: list[cf.Future] = []
@@ -63,10 +68,16 @@ class Jit:
 
     def _entry(self, key: Key) -> _Entry:
         with self.guard:
-            return self.entries.setdefault(key, _Entry())
+            e = self.entries.setdefault(key, _Entry(barred=key[:2] in self.no_tier2))
+            self.entries.move_to_end(key)
+            while len(self.entries) > max(1, self.max_entries):
+                self.entries.popitem(last=False)  # a caller still using it holds its own reference
+            return e
 
     def compile(self, g: Graph, b: Backend) -> tuple[Artifact, bool]:
         """The artifact, and whether it came from the cache."""
+        if why := self.wrong.get((g.hash, b.name)):
+            raise BackendError(why)
         e = self._entry(key_of(g, b))
         with e.lock:  # one compile per key, however many callers
             if hit := e.art is not None:
@@ -77,6 +88,7 @@ class Jit:
             e.calls += 1
             if e.calls >= self.hot_after and not e.asked and not e.barred and "fpga" in b.capabilities:
                 e.asked = True
+                self.pending = [f for f in self.pending if not f.done()]
                 self.pending.append(self.pool.submit(self._promote, g, b, e))
             return e.art, hit
 
@@ -99,14 +111,28 @@ class Jit:
         self.log.append(f"tier 2 of {g.hash[:12]} matched tier 1 on {rounds} vector sets; promoted")
         return True
 
-    def quarantine(self, g: Graph, b: Backend) -> str | None:
-        """Drop an artifact that gave a wrong answer: back to Tier 1, or recompile."""
-        e = self._entry(key_of(g, b))
-        with e.lock:
-            if e.art is None:
-                return None
-            was, e.art, e.tier1, e.barred = e.art.tier, e.tier1, None, True
-        self.log.append(msg := f"tier {was} of {g.hash[:12]} on {b.name} quarantined")
+    def quarantine(self, stage: str, target: str, by: str, blame: bool) -> str:
+        """Act on a wrong answer. Tier 2 goes back to Tier 1. Otherwise, if
+        `blame`, the target may not run this program again; if it is unclear
+        who was wrong, every later answer says so."""
+        key, short = (stage, target), stage[:12]
+        with self.guard:
+            found = [e for k, e in self.entries.items() if k[:2] == key]
+        for e in found:
+            with e.lock:
+                if blame and e.art is not None and e.art.tier == 2:
+                    e.art, e.tier1, e.barred = e.tier1, None, True
+                    self.no_tier2.add(key)
+                    self.log.append(msg := f"tier 2 of {short} on {target} quarantined")
+                    return msg
+        if blame:
+            msg = self.wrong[key] = f"{target} disagreed with {by} on program {short}, so it is quarantined there"
+            with self.guard:
+                for k in [k for k in self.entries if k[:2] == key]:
+                    del self.entries[k]
+        else:
+            msg = self.suspects[key] = f"an earlier check of program {short} on {target} disagreed with {by}; which was wrong is not known"
+        self.log.append(msg)
         return msg
 
     def wait(self) -> None:

@@ -4,7 +4,7 @@ import shutil
 import fake_cupy
 import numpy as np
 import pytest
-from fuzz import CARRIERS, agree, random_graph
+from fuzz import CARRIERS, agree, hostile, random_graph
 
 import ocompute as oc
 from ocompute import codegen, swar
@@ -45,6 +45,20 @@ def test_matches_the_oracle(name, d):
         agree(b.execute(b.compile(g), x).outputs, evaluate(g, x), 5e-2 if d is oc.f16 else 2e-4)
         ran += 1
     assert ran or (name, d.name) in {("metal", "f64"), ("cuda", "f16")}
+    b.close()
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+@pytest.mark.parametrize("d", [oc.f32, oc.f64], ids=str)
+def test_nan_and_infinity_match_the_oracle(name, d):
+    b = make(name)
+    for s in range(12):
+        g, _ = random_graph(s, d)
+        if b.refuses(g):
+            continue
+        x = [hostile(np.random.default_rng(s), t, k) for t, k in g.inputs]
+        for got, want in zip(b.execute(b.compile(g), x).outputs, evaluate(g, x)):
+            np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
     b.close()
 
 

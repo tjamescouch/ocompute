@@ -12,7 +12,7 @@ import numpy as np
 from .backends.base import Backend, BackendError
 from .ir import DType, Graph, IRError, dtype_of, infer_dtype, trace, wire_name
 from .jit import Jit
-from .router import Policy, Router, parse_via
+from .router import OffLanError, Policy, Router, RoutingError, parse_via
 from .witness import Evidence, Record, Witness, _union, scrub, tips
 
 
@@ -62,6 +62,8 @@ class Runtime:
                 if i + 1 == len(tries):
                     raise BackendError(scrub("; ".join(notes))) from e
                 continue
+            if doubt := self.jit.suspects.get((g.hash, b.name)):
+                notes.append(doubt)
             for x, o in zip(raw.outputs, g.outputs):
                 if x.shape != o.shape or x.dtype != o.dtype.storage:
                     raise BackendError(f"{b.name} returned {x.dtype}{x.shape} for {o.dtype}{o.shape}")
@@ -88,15 +90,32 @@ class Runtime:
         final = [np.array(o.data) if (w := wire_name(o)) is None else env[w] for o in g.outputs]
         return final, tuple(records)
 
+    def _check_referee(self, p: Policy):
+        """Refuse a `verify=` that could never work before anything runs."""
+        if not p.verify:
+            return
+        for name in parse_via(p.verify).targets:
+            if name in p.targets:
+                raise ValueError(f"{name} cannot verify itself; name another target")
+            if (b := self.router.backends.get(name)) is None:
+                raise RoutingError(f"verify={name}: no such target; have {', '.join(sorted(self.router.backends))}")
+            if b.off_lan:
+                raise OffLanError(f"verify={name} sends data off the local network; call .verify('{name}(budget=...)') on the Witness instead")
+
     def run(self, g: Graph, inputs: list[np.ndarray], policy="auto", single: bool = True, parents=(), before=((), ())) -> Witness:
         p = parse_via(policy)
+        self._check_referee(p)
         outs, records = self.run_encoded(g, inputs, p, parents)
         vals = [o.dtype.decode(x) for x, o in zip(outs, g.outputs)]
         value = vals[0] if single else tuple(vals)
         own = tuple(Evidence("precision", "NOTE", {"note": n}, (r.id,)) for r in records for n in r.notes if n.startswith("f64 was"))
-        w = Witness(value, records, own, (self, g, inputs, outs, records, single))
+        w = Witness(value, records, own, (self, g, inputs, outs, records, single, p))
         if p.verify:
-            w = w.verify(p.verify)
+            try:
+                w = w.verify(p.verify)
+            except (ValueError, RoutingError, BackendError) as e:  # the answer still stands, unchecked
+                why = Evidence("cross-check", "SKIPPED", {"note": scrub(f"not checked by {p.verify}: {e}")[:600]}, tuple(r.id for r in records))
+                w = Witness(w.value, w.provenance, (*w.evidence, why), w.call)
         return Witness(w.value, _union(before[0], w.provenance), _union(before[1], w.evidence), w.call)
 
 

@@ -37,9 +37,9 @@ def _ufunc2(op: str, d: DType, a, b):
         return _wrap(r, d)
     with np.errstate(all="ignore"):
         if op == "min":
-            return np.where(b < a, b, a)
+            return np.minimum(a, b)  # NaN wins, whichever side it is on
         if op == "max":
-            return np.where(a < b, b, a)
+            return np.maximum(a, b)
         f = {"add": np.add, "sub": np.subtract, "mul": np.multiply, "div": np.divide,
              "and": np.bitwise_and, "or": np.bitwise_or, "xor": np.bitwise_xor,
              "eq": np.equal, "lt": np.less}[op]
@@ -58,6 +58,15 @@ def _reduce(op: str, d: DType, a: np.ndarray, axes) -> np.ndarray:
     return x[0]
 
 
+def _saturate(x: np.ndarray, d: DType) -> np.ndarray:
+    """Whole f64 values to the nearest word that `d` has; NaN to 0."""
+    signed = d.kind != "uint"
+    lo, hi = (-(1 << (d.bits - 1)), (1 << (d.bits - 1)) - 1) if signed else (0, (1 << d.bits) - 1)
+    low, high = x <= float(lo), x >= float(hi + 1)
+    r = np.where(low | high | np.isnan(x), 0.0, x).astype(d.storage)
+    return np.where(low, d.storage.type(lo), np.where(high, d.storage.type(hi), r))
+
+
 def _cast(a, src: DType, d: DType):
     if src.kind == "fixed":
         a = a.astype(np.float64) / (1 << src.param)
@@ -66,9 +75,12 @@ def _cast(a, src: DType, d: DType):
     if d.kind == "gf":
         return np.mod(a.astype(np.int64) if src.kind == "int" else a.astype(np.uint64), d.param).astype(np.uint32)
     if d.kind == "fixed":
-        return _wrap(np.floor(a.astype(np.float64) * (1 << d.param)).astype(np.int64), d)
+        if a.dtype.kind != "f":
+            return _wrap(np.left_shift(a.astype(np.int64), d.param), d)
+        x = np.floor(a.astype(np.float64) * (1 << d.param))
+        return _saturate(x, d) if src.kind == "float" else _wrap(x.astype(np.int64), d)
     if d.kind in ("int", "uint") and a.dtype.kind == "f":
-        a = np.trunc(a).astype(np.int64)
+        return _saturate(np.trunc(a.astype(np.float64)), d)
     return a.astype(d.storage)
 
 

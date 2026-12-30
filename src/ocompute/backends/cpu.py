@@ -1,6 +1,7 @@
 """Multi-core CPU: C kernels through the system compiler, or the numpy oracle."""
 from __future__ import annotations
 
+import _ctypes
 import concurrent.futures as cf
 import ctypes
 import os
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import weakref
 
 import numpy as np
 
@@ -39,6 +41,11 @@ def run_program(p: Program, inputs, alloc, call) -> list:
 
     walk(p.steps)
     return [env[b] for b, _ in p.outputs]
+
+
+class _Library:
+    def __init__(self, lib):
+        weakref.finalize(self, _ctypes.dlclose, lib._handle).atexit = False
 
 
 class CpuBackend(Backend):
@@ -77,11 +84,14 @@ class CpuBackend(Backend):
         if r.returncode:
             raise BackendError(f"cpu: the C compiler refused the kernel: {r.stderr[:2000]}")
         lib = ctypes.CDLL(base + ".so")
+        for end in (".c", ".so"):
+            os.unlink(base + end)  # the mapping stays until the library is closed
         fns = {}
         for k in p.kernels():
             fn = getattr(lib, k.name)
             fn.argtypes, fn.restype = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.c_uint32], None
             fns[k.name] = fn
+        p.library = _Library(lib)  # unloaded when the artifact goes
         label = "cpu-swar64-jit" if packed else self.label
         return Artifact(self.name, g.hash, tier, label, ("c", p, fns, packed), src, time.perf_counter() - t0)
 
