@@ -13,10 +13,12 @@ import pytest
 from fuzz import CARRIERS, agree, random_graph
 
 import ocompute as oc
+from ocompute.backends import browser
 from ocompute.backends.base import BackendError
 from ocompute.backends.browser import BrowserRing
 from ocompute.backends.oracle import OracleBackend
 from ocompute.interp import evaluate
+from ocompute.ir import partition
 from ocompute.runtime import Runtime
 from ocompute.wire import pack
 
@@ -67,6 +69,11 @@ def slow(a, b):
     return a
 
 
+def split_evenly(monkeypatch):
+    """Give every peer a stage. By default a tab measured as slow, as on a busy CI machine, may get none."""
+    monkeypatch.setattr(browser, "partition", lambda g, weights: partition(g, [1.0] * len(weights)))
+
+
 def mats(n):
     # Scaled so rounding does not grow from one product to the next.
     r = np.random.default_rng(0)
@@ -75,7 +82,7 @@ def mats(n):
 
 @needs_chrome
 @pytest.mark.parametrize("extra", ["", "&gpu=off"], ids=["default", "javascript"])
-def test_a_ring_gives_the_oracle_answer_without_relaying(world, extra):
+def test_a_ring_gives_the_oracle_answer_without_relaying(world, extra, monkeypatch):
     world.open(3, extra)
     for d in CARRIERS:
         for s in range(6):
@@ -92,6 +99,7 @@ def test_a_ring_gives_the_oracle_answer_without_relaying(world, extra):
     out, _ = world.rt.run_encoded(g, [n, m], "(browser-ring, strict=true)")
     for a, b in zip(out, evaluate(g, [n, m])):
         np.testing.assert_array_equal(a, b)
+    split_evenly(monkeypatch)
     w = oc.omnijit(slow, rt=world.rt, via="(browser-ring, peers=3, strict=true)")(*mats(64)).verify()
     assert w.trust == "AGREE" and dict(w.provenance[0].counters)["stages"] == 3
     assert "-ring-3peers" in w.provenance[0].label
@@ -100,8 +108,9 @@ def test_a_ring_gives_the_oracle_answer_without_relaying(world, extra):
 
 
 @needs_chrome
-def test_the_ring_heals_when_a_tab_dies_mid_job(world):
+def test_the_ring_heals_when_a_tab_dies_mid_job(world, monkeypatch):
     world.open(3, "&gpu=off")
+    split_evenly(monkeypatch)
     a, b = mats(420)
     want = evaluate(oc.trace(slow, [(oc.f32, a.shape)] * 2)[0], [a, b])[0]
     f = oc.omnijit(slow, rt=world.rt, via="(browser-ring, peers=3, strict=true)")
