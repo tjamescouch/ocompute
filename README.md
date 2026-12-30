@@ -32,7 +32,8 @@ The function never says where it runs. `f.on(...)` does:
 | `metal`, `cpu`, `cuda`, `fpga` | that one, falling back with a note in the Witness |
 | `(metal, strict=true)` | that one or an error |
 | `(fpga, verify=metal)` | run on one, check on the other |
-| `pipeline(metal, cpu)` | split the graph across them |
+| `pipeline(metal, cpu)` | split the graph stages across them |
+| `shard(metal, cpu)` | split a batch or map-reduce axis across them in parallel |
 | `browser-ring(peers=4)` | browser tabs over WebRTC |
 | `mycloud(budget=2)` | a rented machine you registered; refused without a budget |
 
@@ -140,6 +141,7 @@ Version 0.1: names may still change. See [owl/product.md](owl/product.md) for th
   - [witness-monad](owl/components/witness-monad.md) — Composable monadic Witness wrapper for `sel` integration
 - **Behaviors:**
   - [jit-and-dispatch](owl/behaviors/jit-and-dispatch.md)
+  - [data-parallel-sharding](owl/behaviors/data-parallel-sharding.md)
   - [browser-ring-execution](owl/behaviors/browser-ring-execution.md)
   - [cross-hardware-verification](owl/behaviors/cross-hardware-verification.md)
 - **Constraints:** [owl/constraints.md](owl/constraints.md)

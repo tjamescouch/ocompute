@@ -163,13 +163,17 @@ def verify(w: Witness, via: str | None = None, tol: float | None = None, rounds:
 
 def _points(rt, g, degree, policy, records, judge, by, rounds, seed, detail) -> bool:
     primes = {o.dtype.param for o in g.outputs}
-    if len(records) != 1 or len(primes) != 1:
+    shard_targets = tuple(r.target for r in records if dict(r.counters).get("shard"))
+    if (len(records) != 1 and not shard_targets) or len(primes) != 1:
         return True
     away = [r.target for r in (*records, *by) if (t := rt.router.backends.get(r.target)) and t.off_lan]
     if away:
         detail["points_skipped"] = f"more runs on {away[0]} would go past the budget given for one"
         return True
-    same = replace(policy, targets=(records[0].target,), strict=True, pipeline=False, verify=None)
+    if len(shard_targets) >= 2:
+        same = replace(policy, targets=shard_targets, strict=True, pipeline=False, shard=True, verify=None)
+    else:
+        same = replace(policy, targets=(records[0].target,), strict=True, pipeline=False, shard=False, verify=None)
     try:
         for k in range(rounds):
             x = vectors(g, seed + 1 + k)

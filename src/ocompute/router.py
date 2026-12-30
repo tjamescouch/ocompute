@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field, replace
 
 from .backends.base import Backend, Telemetry
-from .ir import Graph, IRError, Stage, f64, partition
+from .ir import Graph, IRError, ShardSpec, Stage, analyze_shards, f64, partition
 
 
 class RoutingError(RuntimeError):
@@ -20,7 +20,8 @@ class OffLanError(RoutingError):
 @dataclass(frozen=True)
 class Policy:
     targets: tuple[str, ...] = ()  # empty: automatic
-    pipeline: bool = False  # split the graph across `targets`
+    pipeline: bool = False  # split the graph stages across `targets`
+    shard: bool = False  # split an independent data/reduction axis across `targets`
     options: tuple = ()
     verify: str | None = None
     strict: bool = False  # never fall back
@@ -46,7 +47,7 @@ def _value(s: str):
 
 def parse_via(text: "str | Policy | None") -> Policy:
     """`auto` | `metal` | `browser-ring(peers=4)` | `colab(budget=2)` |
-    `(fpga, verify=metal, strict=true)` | `pipeline(metal, cpu)`"""
+    `(fpga, verify=metal, strict=true)` | `pipeline(metal, cpu)` | `shard(metal, cpu)`"""
     if isinstance(text, Policy):
         return text
     s = (text or "auto").strip().removeprefix("via ").strip()
@@ -56,19 +57,23 @@ def parse_via(text: "str | Policy | None") -> Policy:
     head, parts = m[1], [p.strip() for p in (m[2] or "").split(",") if p.strip()]
     names = [p for p in parts if "=" not in p]
     opts = {k.strip(): _value(v.strip()) for k, v in (p.split("=", 1) for p in parts if "=" in p)}
-    if head and head != "pipeline":
+    if head and head not in ("pipeline", "shard"):
         if names:
             raise IRError(f"via {head}: options are key=value, got {names[0]!r}")
         names = [head]
-    if not names or (head == "pipeline" and len(names) < 2) or (not head and len(names) != 1):
+    if not names or (head in ("pipeline", "shard") and len(names) < 2) or (not head and len(names) != 1):
         raise IRError(f"cannot read the via policy {text!r}")
     for flag in ("strict", "downcast"):
         if not isinstance(opts.get(flag, False), bool):
             raise IRError(f"via: {flag} is true or false")
     if not isinstance(opts.get("verify", ""), str):
         raise IRError("via: verify names a target")
-    p = Policy(tuple(n for n in names if n != "auto"), head == "pipeline", verify=opts.pop("verify", None),
-               strict=opts.pop("strict", False), downcast=opts.pop("downcast", False),
+    if "weights" in opts and opts["weights"] not in ("even", "speed", "memory"):
+        raise IRError(f"via: weights must be even, speed, or memory, got {opts['weights']!r}")
+    if "axis" in opts and (not isinstance(opts["axis"], int) or isinstance(opts["axis"], bool)):
+        raise IRError(f"via: axis must be an integer, got {opts['axis']!r}")
+    p = Policy(tuple(n for n in names if n != "auto"), head == "pipeline", head == "shard",
+               verify=opts.pop("verify", None), strict=opts.pop("strict", False), downcast=opts.pop("downcast", False),
                budget=opts.pop("budget", None), queue_s=float(opts.pop("queue", 5.0)))
     return replace(p, options=tuple(sorted(opts.items())))
 
@@ -82,8 +87,18 @@ class Placement:
 
 
 @dataclass
+class ShardSlice:
+    start: int
+    stop: int
+    placement: Placement
+
+
+@dataclass
 class ExecutionPlan:
     placements: list[Placement]
+    shard_spec: ShardSpec | None = None
+    shards: list[ShardSlice] = field(default_factory=list)
+    invariant_placement: Placement | None = None
 
 
 @dataclass
@@ -174,16 +189,124 @@ class Router:
             notes.append(f"asked for {first}, ran elsewhere: " + "; ".join(w for w in why if w.startswith(first + ":")))
         return Placement(stage, order[0], order[1:], notes)
 
+    def _named(self, p: Policy) -> list[Backend]:
+        targets: list[Backend] = []
+        for name in p.targets:
+            b = self.backends.get(name)
+            if b is None:
+                raise RoutingError(f"via {name}: no such target; have {', '.join(sorted(self.backends))}")
+            if b.off_lan and p.budget is None:
+                raise OffLanError(f"via {name} sends data off the local network; give it a cap, as in {name}(budget=1)")
+            targets.append(b)
+        return targets
+
+    def _route_shards(self, g: Graph, p: Policy) -> ExecutionPlan:
+        targets = self._named(p)
+        spec = analyze_shards(g, axis=p.opt("axis"))
+        if spec is None:
+            if p.strict:
+                raise IRError("cannot shard this graph: no independent axis of length at least 2")
+            pl = self.place(whole(g), replace(p, shard=False))
+            pl.notes.insert(0, "no independent axis to shard; ran whole")
+            return ExecutionPlan([pl])
+
+        N = spec.extent
+        active, unused = targets[:N], targets[N:]
+        K = len(active)
+        b1 = spec.graph_for(1).bytes
+        b2 = spec.graph_for(min(2, N)).bytes
+        per_elem = max(0, b2 - b1)
+        base_bytes = b1 - per_elem
+
+        tels = [b.probe() for b in active]
+        caps: list[int] = []
+        for t in tels:
+            if not t.available:
+                caps.append(0)
+            else:
+                headroom = max(0, t.mem_free - self.limits.min_free_mem)
+                if headroom < base_bytes:
+                    caps.append(0)
+                elif per_elem == 0:
+                    caps.append(N)
+                else:
+                    caps.append(min(N, (headroom - base_bytes) // per_elem))
+
+        wmode = p.opt("weights", "even")
+        if wmode == "speed":
+            w = [max(float(b.ops_per_s), 1.0) for b in active]
+        elif wmode == "memory":
+            w = [float(max((t.mem_free - self.limits.min_free_mem) - base_bytes, 1)) if t.available else 1.0 for t in tels]
+        else:
+            w = [1.0] * K
+
+        rem = N - K
+        total_w = sum(w) or 1.0
+        raw = [rem * wi / total_w for wi in w]
+        counts = [1 + int(r) for r in raw]
+        short = N - sum(counts)
+        for idx in sorted(range(K), key=lambda i: (raw[i] - int(raw[i]), w[i]), reverse=True)[:short]:
+            counts[idx] += 1
+
+        cap_notes: dict[int, str] = {}
+        if per_elem > 0:
+            for _ in range(K):
+                excess = 0
+                for i in range(K):
+                    if 1 <= caps[i] < counts[i]:
+                        room = sum(max(0, caps[j] - counts[j]) for j in range(K) if j != i and caps[j] >= 1)
+                        give = min(counts[i] - caps[i], room)
+                        if give > 0:
+                            counts[i] -= give
+                            excess += give
+                            cap_notes[i] = f"capped {active[i].name} shard to {counts[i]}/{N} elements for memory headroom"
+                if not excess:
+                    break
+                receivers = [j for j in range(K) if caps[j] > counts[j]]
+                while excess > 0 and receivers:
+                    j = max(receivers, key=lambda r: caps[r] - counts[r])
+                    counts[j] += 1
+                    excess -= 1
+                    if counts[j] >= caps[j]:
+                        receivers.remove(j)
+
+        shards: list[ShardSlice] = []
+        placements: list[Placement] = []
+        pos = 0
+        for i, (b, cnt) in enumerate(zip(active, counts)):
+            start, stop = pos, pos + cnt
+            pos = stop
+            sg = spec.graph_for(cnt)
+            st = Stage(sg, tuple(f"s{i}_in{j}" for j in range(len(sg.inputs))), tuple(f"s{i}_out{j}" for j in range(len(sg.outputs))))
+            pl = self.place(st, replace(p, targets=(b.name,), pipeline=False, shard=False))
+            if i in cap_notes:
+                pl.notes.insert(0, cap_notes[i])
+            if i == 0 and unused:
+                pl.notes.insert(0, f"axis of length {N} splits into only {N} shard(s); unused: {', '.join(u.name for u in unused)}")
+            shards.append(ShardSlice(start, stop, pl))
+            placements.append(pl)
+
+        inv_pl: Placement | None = None
+        if spec.invariant_graph is not None:
+            inv_pl = self.place(whole(spec.invariant_graph), replace(p, targets=(active[0].name,), pipeline=False, shard=False))
+            placements.append(inv_pl)
+        return ExecutionPlan(placements, shard_spec=spec, shards=shards, invariant_placement=inv_pl)
+
     def route(self, g: Graph, p: Policy) -> ExecutionPlan:
+        if p.shard:
+            return self._route_shards(g, p)
         if not p.pipeline:
             return ExecutionPlan([self.place(whole(g), p)])
-        speed = []
-        for name in p.targets:
-            if name not in self.backends:
-                raise RoutingError(f"via {name}: no such target; have {', '.join(sorted(self.backends))}")
-            speed.append(self.backends[name].ops_per_s)
-        # An even split unless told otherwise: the point of naming a pipeline.
-        stages = partition(g, speed if p.opt("weights") == "speed" else [1.0] * len(speed))
+        targets = self._named(p)
+        wmode = p.opt("weights", "even")
+        if wmode == "speed":
+            weights = [float(b.ops_per_s) for b in targets]
+        elif wmode == "memory":
+            weights = [float(max(b.probe().mem_free - self.limits.min_free_mem, 1)) for b in targets]
+        else:
+            # An even split unless told otherwise: the point of naming a pipeline.
+            weights = [1.0] * len(targets)
+        stages = partition(g, weights)
         plan = ExecutionPlan([self.place(s, replace(p, targets=(t,), pipeline=False)) for s, t in zip(stages, p.targets)])
         if len(stages) < len(p.targets):
             plan.placements[0].notes.append(f"the graph splits into only {len(stages)} stage(s); unused: {', '.join(p.targets[len(stages):])}")

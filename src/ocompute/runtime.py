@@ -1,6 +1,7 @@
 """Trace, route, compile, execute, witness: the path of one call."""
 from __future__ import annotations
 
+import concurrent.futures as cf
 import functools
 import threading
 import time
@@ -10,6 +11,7 @@ from typing import Callable, Sequence
 import numpy as np
 
 from .backends.base import Backend, BackendError
+from .interp import _ufunc2
 from .ir import DType, Graph, IRError, dtype_of, infer_dtype, trace, wire_name
 from .jit import Jit
 from .router import OffLanError, Policy, Router, RoutingError, parse_via
@@ -31,6 +33,35 @@ def array(value, dtype: "DType | str") -> Array:
     return Array(value, dtype_of(dtype) if isinstance(dtype, str) else dtype)
 
 
+def _fold_partials(op: str, dtype: DType, partials: list[np.ndarray]) -> np.ndarray:
+    if len(partials) == 1:
+        return partials[0]
+    if dtype.kind == "float" and op in ("add", "mul"):
+        with np.errstate(all="ignore"):
+            stacked = np.stack(partials, axis=0)
+            out = stacked.sum(axis=0, dtype=np.float64) if op == "add" else stacked.prod(axis=0, dtype=np.float64)
+            return np.asarray(out).astype(dtype.storage)
+    acc = partials[0]
+    for p in partials[1:]:
+        acc = _ufunc2(op, dtype, acc, p)
+    return np.asarray(acc).astype(dtype.storage, copy=False)
+
+
+def _fold_arg(arg_op: str, val_dtype: DType, parts: list[tuple[int, np.ndarray, np.ndarray]]) -> np.ndarray:
+    s0, idx0, val0 = parts[0]
+    best_idx = idx0.astype(np.int32) + np.int32(s0)
+    best_val = val0
+    for sk, idx_k, val_k in parts[1:]:
+        cand_idx = idx_k.astype(np.int32) + np.int32(sk)
+        with np.errstate(all="ignore"):
+            better = (val_k < best_val) if arg_op == "argmin" else (best_val < val_k)
+            if val_dtype.kind == "float":
+                better = better | (np.isnan(val_k) & ~np.isnan(best_val))
+        best_val = np.where(better, val_k, best_val)
+        best_idx = np.where(better, cand_idx, best_idx)
+    return np.asarray(best_idx, dtype=np.int32)
+
+
 class Runtime:
     def __init__(self, backends: Sequence[Backend] | None = None, hot_after: int = 8):
         self.router = Router({})
@@ -49,7 +80,7 @@ class Runtime:
 
     # -- one stage, with fallback
 
-    def _stage(self, pl, inputs, p: Policy, parents) -> tuple[list[np.ndarray], Record]:
+    def _stage(self, pl, inputs, p: Policy, parents, extra_counters: dict | None = None) -> tuple[list[np.ndarray], Record]:
         notes, g = list(pl.notes), pl.stage.graph
         tries = [pl.target, *([] if p.strict else pl.fallbacks)]
         for i, b in enumerate(tries):
@@ -68,16 +99,61 @@ class Runtime:
                 if x.shape != o.shape or x.dtype != o.dtype.storage:
                     raise BackendError(f"{b.name} returned {x.dtype}{x.shape} for {o.dtype}{o.shape}")
             prec = g.precision if raw.precision in ("native", "exact") else raw.precision
+            counters = {**raw.counters, **(extra_counters or {})}
             return raw.outputs, Record.new(
                 parents=parents, stage=g.hash, target=b.name, label=raw.label or art.label, device=raw.device,
                 precision=prec, wall_s=time.perf_counter() - t0, kernel_s=raw.kernel_s, compile_s=0.0 if hit else art.compile_s,
-                cached=hit, counters=raw.counters, notes=tuple(notes + raw.notes))
+                cached=hit, counters=counters, notes=tuple(notes + raw.notes))
         raise AssertionError("unreachable")
+
+    def _run_sharded(self, g: Graph, plan, inputs: list[np.ndarray], p: Policy, parents) -> tuple[list[np.ndarray], tuple[Record, ...]]:
+        spec = plan.shard_spec
+        assert spec is not None
+        K = len(plan.shards)
+        tasks: list[Callable[[], tuple[list[np.ndarray], Record]]] = []
+        for i, sh in enumerate(plan.shards):
+            s_ins = [bd.slice_array(inputs, sh.start, sh.stop) for bd in spec.bindings]
+            tag = {"shard": f"{i + 1}/{K}[{sh.start}:{sh.stop}]"}
+            tasks.append(lambda _pl=sh.placement, _in=s_ins, _t=tag: self._stage(_pl, _in, p, parents, _t))
+        if plan.invariant_placement is not None:
+            inv_ins = [inputs[idx] for idx in spec.invariant_inputs]
+            tasks.append(lambda _pl=plan.invariant_placement, _in=inv_ins: self._stage(_pl, _in, p, parents))
+
+        with cf.ThreadPoolExecutor(len(tasks), thread_name_prefix="ocompute-shard") as pool:
+            futs = [pool.submit(fn) for fn in tasks]
+            results = [f.result() for f in futs]
+
+        shard_outs = [r[0] for r in results[:K]]
+        inv_outs = results[K][0] if plan.invariant_placement is not None else []
+        records = tuple(r[1] for r in results)
+
+        final: list[np.ndarray] = []
+        for op, o in zip(spec.outputs, g.outputs):
+            if op.kind == "const":
+                val = np.array(op.data)
+            elif op.kind == "invariant":
+                val = inv_outs[op.inv_slot]
+            elif op.kind == "slice":
+                val = np.ascontiguousarray(np.concatenate([so[op.shard_slot] for so in shard_outs], axis=op.axis))
+            elif op.kind == "reduce":
+                val = _fold_partials(op.reducer, op.dtype, [so[op.shard_slot] for so in shard_outs])
+            elif op.kind == "arg":
+                assert op.val_dtype is not None
+                val = _fold_arg(op.reducer, op.val_dtype,
+                                [(sh.start, so[op.shard_slot], so[op.shard_slot + 1]) for sh, so in zip(plan.shards, shard_outs)])
+            else:
+                raise AssertionError(f"unknown shard output mode {op.kind!r}")
+            if val.shape != o.shape or val.dtype != o.dtype.storage:
+                raise BackendError(f"reassembled shard output has {val.dtype}{val.shape} for {o.dtype}{o.shape}")
+            final.append(val)
+        return final, records
 
     def run_encoded(self, g: Graph, inputs: list[np.ndarray], policy, parents=()) -> tuple[list[np.ndarray], tuple[Record, ...]]:
         """Arrays in storage form in and out."""
         p = parse_via(policy)
         plan = self.router.route(g, p)
+        if plan.shard_spec is not None:
+            return self._run_sharded(g, plan, inputs, p, parents)
         if len(plan.placements) == 1 and not p.pipeline:
             outs, rec = self._stage(plan.placements[0], inputs, p, parents)
             return outs, (rec,)

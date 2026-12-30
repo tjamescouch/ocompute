@@ -7,6 +7,7 @@ overloaded on `Node`, so tracing a function is just calling it on inputs.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import math
@@ -1057,6 +1058,518 @@ def wire_name(o: Node) -> str | None:
     if o.op == "const":
         return None
     return f"in{o.attr('index')}" if o.op == "input" else o.hash[:24]
+
+
+# ---------------------------------------------------------------- data-parallel & map-reduce sharding
+
+
+class _Coupled(Exception):
+    """Axis propagation hit an operation that couples elements across slices."""
+
+
+@dataclass(frozen=True)
+class ShardBinding:
+    """One input of a specialized shard graph: a slice or full view of a host array."""
+
+    kind: str  # "input" | "const"
+    index: int
+    axis: int | None
+    dtype: DType
+    full_shape: tuple[int, ...]
+    data: np.ndarray | None = field(default=None, repr=False)
+
+    def shape_for(self, m: int) -> tuple[int, ...]:
+        if self.axis is None:
+            return self.full_shape
+        return (*self.full_shape[:self.axis], m, *self.full_shape[self.axis + 1:])
+
+    def slice_array(self, host_inputs: Sequence[np.ndarray], start: int, stop: int) -> np.ndarray:
+        arr = host_inputs[self.index] if self.kind == "input" else self.data
+        if self.axis is None:
+            return arr
+        idx = (slice(None),) * self.axis + (slice(start, stop),)
+        return np.ascontiguousarray(arr[idx])
+
+
+@dataclass(frozen=True)
+class OutputPlan:
+    """How one output of the full graph is reassembled from shard outputs."""
+
+    kind: str  # "slice" | "reduce" | "arg" | "const" | "invariant"
+    dtype: DType
+    shape: tuple[int, ...]
+    shard_slot: int = -1
+    axis: int = 0
+    reducer: str = ""
+    val_dtype: DType | None = None
+    inv_slot: int = -1
+    data: np.ndarray | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class ShardSpec:
+    """Horizontal decomposition of `graph` along an independent axis of length `extent`."""
+
+    graph: Graph
+    extent: int
+    bindings: tuple[ShardBinding, ...]
+    outputs: tuple[OutputPlan, ...]
+    invariant_graph: Graph | None
+    invariant_inputs: tuple[int, ...]
+    _build: Callable[[int], Graph] = field(repr=False)
+
+    def graph_for(self, width: int) -> Graph:
+        if not 1 <= width <= self.extent:
+            raise IRError(f"shard width {width} is outside 1..{self.extent}")
+        return self._build(int(width))
+
+    @property
+    def replicated_bytes(self) -> int:
+        return sum(math.prod(b.full_shape) * b.dtype.storage.itemsize for b in self.bindings if b.axis is None)
+
+    @property
+    def primary_axis(self) -> int:
+        axes = [b.axis for b in self.bindings if b.kind == "input" and b.axis is not None]
+        return min(axes, default=0)
+
+
+class _ShardBuilder:
+    def __init__(self, extent: int):
+        self.N = extent
+        self.bindings: list[ShardBinding] = []
+        self.bind_index: dict[tuple, int] = {}
+        self.memo: dict[tuple[str, int | None], object] = {}
+
+    def _bind(self, kind: str, index: int, axis: int | None, dtype: DType, shape: tuple[int, ...],
+              data: np.ndarray | None = None, key: tuple | None = None) -> int:
+        k = key or (kind, index, axis)
+        if k not in self.bind_index:
+            self.bind_index[k] = len(self.bindings)
+            self.bindings.append(ShardBinding(kind, index, axis, dtype, tuple(shape), data))
+        return self.bind_index[k]
+
+    def trace(self, n: Node, d: int | None) -> Callable:
+        key = (n.hash, d)
+        if key in self.memo:
+            hit = self.memo[key]
+            if isinstance(hit, _Coupled):
+                raise hit
+            return hit  # type: ignore[return-value]
+        try:
+            raw = self._build_node(n, d)
+        except _Coupled as e:
+            self.memo[key] = e
+            raise
+
+        def emit(m: int, ins: Sequence[Node], cache: dict) -> Node:
+            if key not in cache:
+                cache[key] = raw(m, ins, cache)
+            return cache[key]
+
+        self.memo[key] = emit
+        return emit
+
+    def _build_node(self, n: Node, d: int | None) -> Callable:
+        if d is None:
+            if n.op == "const":
+                return lambda m, ins, c: n
+            if n.op == "input":
+                slot = self._bind("input", n.attr("index"), None, n.dtype, n.shape)
+                return lambda m, ins, c: ins[slot]
+            if n.op == "proj":
+                lf = self.trace(n.args[0], None)
+                idx = n.attr("index")
+                return lambda m, ins, c: _mk("proj", (lf(m, ins, c),), n.dtype, n.shape, index=idx)
+            afns = [self.trace(a, None) for a in n.args]
+            return lambda m, ins, c: Node(n.op, tuple(f(m, ins, c) for f in afns), n.dtype, n.shape, n.attrs, n.data, n.body)
+
+        if not (0 <= d < n.ndim and n.shape[d] == self.N):
+            raise _Coupled(f"{n.op} does not carry extent {self.N} on axis {d}")
+        shape_m = lambda m, sh=n.shape, ax=d: (*sh[:ax], m, *sh[ax + 1:])  # noqa: E731
+
+        if n.op == "input":
+            slot = self._bind("input", n.attr("index"), d, n.dtype, n.shape)
+            return lambda m, ins, c: ins[slot]
+        if n.op == "const":
+            slot = self._bind("const", -1, d, n.dtype, n.shape, n.data, key=("const", n.hash, d))
+            return lambda m, ins, c: ins[slot]
+        if n.op in ELEMENTWISE:
+            afns = [self.trace(a, d) for a in n.args]
+            return lambda m, ins, c: Node(n.op, tuple(f(m, ins, c) for f in afns), n.dtype, shape_m(m), n.attrs)
+        if n.op == "broadcast":
+            x = n.args[0]
+            pad = n.ndim - x.ndim
+            xf = self.trace(x, None if (d < pad or x.shape[d - pad] == 1) else (d - pad))
+
+            def emit_bcast(m: int, ins: Sequence[Node], c: dict) -> Node:
+                xv, sm = xf(m, ins, c), shape_m(m)
+                return xv if xv.shape == sm else Node("broadcast", (xv,), n.dtype, sm, ())
+
+            return emit_bcast
+        if n.op == "transpose":
+            perm = n.attr("perm")
+            xf = self.trace(n.args[0], perm[d])
+            return lambda m, ins, c: Node("transpose", (xf(m, ins, c),), n.dtype, shape_m(m), n.attrs)
+        if n.op == "reshape":
+            x = n.args[0]
+            before = math.prod(n.shape[:d])
+            src_d = next((i for i in range(x.ndim) if x.shape[i] == self.N and math.prod(x.shape[:i]) == before), None)
+            if src_d is None:
+                raise _Coupled(f"reshape from {list(x.shape)} to {list(n.shape)} mixes the sharded axis")
+            xf = self.trace(x, src_d)
+
+            def emit_reshape(m: int, ins: Sequence[Node], c: dict) -> Node:
+                xv, sm = xf(m, ins, c), shape_m(m)
+                return xv if xv.shape == sm else Node("reshape", (xv,), n.dtype, sm, ())
+
+            return emit_reshape
+        if n.op == "roll":
+            if n.attr("axis") == d:
+                raise _Coupled(f"roll couples elements along axis {d}")
+            xf = self.trace(n.args[0], d)
+            return lambda m, ins, c: Node("roll", (xf(m, ins, c),), n.dtype, shape_m(m), n.attrs)
+        if n.op == "slice":
+            starts, steps = n.attr("starts"), n.attr("steps")
+            x = n.args[0]
+            if not (starts[d] == 0 and steps[d] == 1 and n.shape[d] == x.shape[d] == self.N):
+                raise _Coupled(f"slice cuts across axis {d}")
+            xf = self.trace(x, d)
+            return lambda m, ins, c: Node("slice", (xf(m, ins, c),), n.dtype, shape_m(m), n.attrs)
+        if n.op == "concat":
+            if n.attr("axis") == d:
+                raise _Coupled(f"concat joins along axis {d}")
+            afns = [self.trace(a, d) for a in n.args]
+            return lambda m, ins, c: Node("concat", tuple(f(m, ins, c) for f in afns), n.dtype, shape_m(m), n.attrs)
+        if n.op == "take":
+            table, idx = n.args
+            ax = n.attr("axis")
+            if d < ax:
+                tf, jf = self.trace(table, d), self.trace(idx, None)
+            elif d < ax + idx.ndim:
+                tf, jf = self.trace(table, None), self.trace(idx, d - ax)
+            else:
+                tf, jf = self.trace(table, d - idx.ndim + 1), self.trace(idx, None)
+            return lambda m, ins, c: Node("take", (tf(m, ins, c), jf(m, ins, c)), n.dtype, shape_m(m), n.attrs)
+        if n.op == "contract":
+            A, B = n.args
+            af, bf = (self.trace(A, 0), self.trace(B, None)) if d == 0 else (self.trace(A, None), self.trace(B, 1))
+            return lambda m, ins, c: Node("contract", (af(m, ins, c), bf(m, ins, c)), n.dtype, shape_m(m), n.attrs)
+        if n.op == "reduce":
+            x, axes = n.args[0], n.attr("axes")
+            kept = [i for i in range(x.ndim) if i not in axes]
+            xf = self.trace(x, kept[d])
+            return lambda m, ins, c: Node("reduce", (xf(m, ins, c),), n.dtype, shape_m(m), n.attrs)
+        if n.op in ("argmin", "argmax"):
+            x, ax = n.args[0], n.attr("axis")
+            xf = self.trace(x, d if d < ax else d + 1)
+            return lambda m, ins, c: Node(n.op, (xf(m, ins, c),), n.dtype, shape_m(m), n.attrs)
+        if n.op == "proj":
+            return self._trace_proj(n, d)
+        raise _Coupled(f"{n.op} cannot be sharded along axis {d}")
+
+    def _trace_proj(self, n: Node, d: int) -> Callable:
+        loop, j = n.args[0], n.attr("index")
+        k, body = loop.attr("carry"), loop.body
+        assert body is not None
+        carry_axes: list[int | None] = [None] * k
+        carry_axes[j] = d
+        while True:
+            inner = _ShardBuilder(self.N)
+            inner._bind("input", 0, None, i32, ())
+            for r in range(k):
+                ca = carry_axes[r]
+                if ca is not None and (loop.args[r].ndim <= ca or loop.args[r].shape[ca] != self.N):
+                    raise _Coupled("loop carry shape does not align on the sharded axis")
+                inner._bind("input", 1 + r, ca, loop.args[r].dtype, loop.args[r].shape)
+            for r in range(k):
+                if carry_axes[r] is not None:
+                    inner.trace(body.outputs[r], carry_axes[r])
+            changed = False
+            for b in inner.bindings[1 + k:]:
+                if b.kind == "input" and 1 <= b.index <= k:
+                    c_idx = b.index - 1
+                    if carry_axes[c_idx] is None and b.axis is not None:
+                        carry_axes[c_idx] = b.axis
+                        changed = True
+                        break
+                    if b.axis != carry_axes[c_idx]:
+                        raise _Coupled("loop couples carry state across shards")
+            if not changed:
+                body_fns = [inner.trace(body.outputs[r], carry_axes[r]) for r in range(k)]
+                for b in inner.bindings[1 + k:]:
+                    if b.kind == "input" and 1 <= b.index <= k and b.axis != carry_axes[b.index - 1]:
+                        raise _Coupled("loop couples carry state across shards")
+                break
+
+        init_fns = [self.trace(loop.args[r], carry_axes[r]) for r in range(k)]
+        cap_fns: list[Callable] = []
+        for b in inner.bindings[1 + k:]:
+            if b.kind == "input":
+                cap_idx = b.index - 1 - k
+                cap_fns.append(self.trace(loop.args[k + cap_idx], b.axis))
+            else:
+                slot = self._bind("const", -1, b.axis, b.dtype, b.full_shape, b.data,
+                                  key=("const-loop", loop.hash, len(cap_fns), b.axis))
+                cap_fns.append(lambda m, ins, c, s=slot: ins[s])
+
+        loop_key = ("loop-inst", loop.hash, tuple(carry_axes))
+
+        def emit_proj(m: int, ins: Sequence[Node], c: dict) -> Node:
+            if loop_key not in c:
+                new_init = [f(m, ins, c) for f in init_fns]
+                new_caps = [f(m, ins, c) for f in cap_fns]
+                inner_ins = [
+                    input_(0, i32, ()),
+                    *[input_(1 + r, y.dtype, y.shape) for r, y in enumerate(new_init)],
+                    *[input_(1 + k + u, y.dtype, y.shape) for u, y in enumerate(new_caps)],
+                ]
+                ic: dict = {}
+                new_outs = tuple(bf(m, inner_ins, ic) for bf in body_fns)
+                new_sig = tuple([(i32, ())] + [(y.dtype, y.shape) for y in new_init + new_caps])
+                new_body = Graph(new_sig, new_outs)
+                c[loop_key] = Node("loop", tuple([*new_init, *new_caps]), new_init[0].dtype, new_init[0].shape, loop.attrs, None, new_body)
+            nl = c[loop_key]
+            return _mk("proj", (nl,), nl.args[j].dtype, nl.args[j].shape, index=j)
+
+        return emit_proj
+
+
+def _output_options(o: Node, N: int) -> list[tuple]:
+    """Candidate reassembly modes for one graph output `o` at shard extent `N`."""
+    if o.op == "const":
+        return [("const",)]
+    opts: list[tuple] = []
+    for d in range(o.ndim):
+        if o.shape[d] == N:
+            opts.append(("slice", d))
+    inner = o.args[0] if (o.op == "reshape" and o.args[0].op == "reduce" and o.args[0].size == o.size) else (o if o.op == "reduce" else None)
+    if inner is not None:
+        op = inner.attr("reducer")
+        x, axes = inner.args[0], inner.attr("axes")
+        if not (inner.dtype.kind == "fixed" and op == "mul"):
+            for red_d in axes:
+                if x.shape[red_d] == N:
+                    opts.append(("reduce", red_d, op, o.op == "reshape"))
+    if o.op in ("argmin", "argmax"):
+        x, red_d = o.args[0], o.attr("axis")
+        if x.shape[red_d] == N:
+            opts.append(("arg", red_d, o.op))
+    opts.append(("invariant",))
+    return opts
+
+
+def _try_build_spec(g: Graph, N: int, choices: Sequence[tuple], req: tuple[int, int] | None = None) -> ShardSpec | None:
+    if not any(ch[0] in ("slice", "reduce", "arg") for ch in choices):
+        return None
+    b = _ShardBuilder(N)
+    shard_emitters: list[Callable] = []
+    plans: list[OutputPlan] = []
+    inv_nodes: list[Node] = []
+    try:
+        for o, ch in zip(g.outputs, choices):
+            kind = ch[0]
+            if kind == "const":
+                plans.append(OutputPlan("const", o.dtype, o.shape, data=o.data))
+            elif kind == "invariant":
+                plans.append(OutputPlan("invariant", o.dtype, o.shape, inv_slot=len(inv_nodes)))
+                inv_nodes.append(o)
+            elif kind == "slice":
+                _, d = ch
+                ef = b.trace(o, d)
+                slot = len(shard_emitters)
+                shard_emitters.append(ef)
+                plans.append(OutputPlan("slice", o.dtype, o.shape, shard_slot=slot, axis=d))
+            elif kind == "reduce":
+                _, red_d, op, reshaped = ch
+                inner = o.args[0] if reshaped else o
+                xf = b.trace(inner.args[0], red_d)
+                axes = inner.attr("axes")
+
+                def emit_red(m: int, ins: Sequence[Node], c: dict, _xf=xf, _in=inner, _o=o, _op=op, _ax=axes, _rs=reshaped) -> Node:
+                    red = _mk("reduce", (_xf(m, ins, c),), _in.dtype, _in.shape, reducer=_op, axes=_ax)
+                    return _mk("reshape", (red,), _o.dtype, _o.shape) if _rs and red.shape != _o.shape else red
+
+                slot = len(shard_emitters)
+                shard_emitters.append(emit_red)
+                plans.append(OutputPlan("reduce", o.dtype, o.shape, shard_slot=slot, reducer=op))
+            elif kind == "arg":
+                _, red_d, arg_op = ch
+                x = o.args[0]
+                xf = b.trace(x, red_d)
+                val_red = "min" if arg_op == "argmin" else "max"
+                slot = len(shard_emitters)
+                shard_emitters.append(lambda m, ins, c, _xf=xf, _o=o, _ao=arg_op, _rd=red_d: _mk(_ao, (_xf(m, ins, c),), i32, _o.shape, axis=_rd))
+                shard_emitters.append(lambda m, ins, c, _xf=xf, _x=x, _o=o, _vr=val_red, _rd=red_d: _mk("reduce", (_xf(m, ins, c),), _x.dtype, _o.shape, reducer=_vr, axes=(_rd,)))
+                plans.append(OutputPlan("arg", o.dtype, o.shape, shard_slot=slot, reducer=arg_op, val_dtype=x.dtype))
+    except _Coupled:
+        return None
+
+    if not any(bd.axis is not None for bd in b.bindings):
+        return None
+    if req is not None and ("input", req[0], req[1]) not in b.bind_index:
+        return None
+
+    bindings = tuple(b.bindings)
+    inv_graph: Graph | None = None
+    inv_inputs: tuple[int, ...] = ()
+    if inv_nodes:
+        inv_inputs = tuple(sorted({n.attr("index") for n in topo(inv_nodes) if n.op == "input"}))
+        imemo: dict[str, Node] = {}
+        for n in topo(inv_nodes):
+            if n.op == "input":
+                pos = inv_inputs.index(n.attr("index"))
+                imemo[n.hash] = input_(pos, n.dtype, n.shape)
+            else:
+                imemo[n.hash] = with_args(n, [imemo[a.hash] for a in n.args])
+        inv_graph = Graph(tuple(g.inputs[i] for i in inv_inputs), tuple(imemo[o.hash] for o in inv_nodes))
+
+    @functools.lru_cache(maxsize=64)
+    def build_for(width: int) -> Graph:
+        ins = [input_(i, bd.dtype, bd.shape_for(width)) for i, bd in enumerate(bindings)]
+        cache: dict = {}
+        outs = tuple(ef(width, ins, cache) for ef in shard_emitters)
+        return Graph(tuple((bd.dtype, bd.shape_for(width)) for bd in bindings), outs)
+
+    return ShardSpec(g, N, bindings, tuple(plans), inv_graph, inv_inputs, build_for)
+
+
+def _explain_coupling(g: Graph, in_idx: int, req_ax: int) -> str:
+    """Walk forward from `(in_idx, req_ax)` and name the first construct that couples it."""
+    ax: dict[str, int] = {}
+    reduced: dict[str, str] = {}
+    out_hashes = {o.hash for o in g.outputs}
+    for n in g.nodes:
+        if n.op == "input" and n.attr("index") == in_idx:
+            ax[n.hash] = req_ax
+            continue
+        for a in n.args:
+            if a.hash in reduced:
+                if n.op == "reshape" and n.hash in out_hashes and a.op == "reduce" and n.size == a.size:
+                    continue
+                return f"{reduced[a.hash]} over axis {req_ax} is followed by {n.op}"
+        carried = [(i, a, ax[a.hash]) for i, a in enumerate(n.args) if a.hash in ax]
+        if not carried:
+            continue
+        _, a0, d0 = carried[0]
+        if n.op in ELEMENTWISE:
+            if len({d for _, _, d in carried}) > 1:
+                return f"{n.op} combines different sharded axes"
+            ax[n.hash] = d0
+        elif n.op == "broadcast":
+            ax[n.hash] = (n.ndim - a0.ndim) + d0
+        elif n.op == "transpose":
+            ax[n.hash] = n.attr("perm").index(d0)
+        elif n.op == "reshape":
+            before = math.prod(a0.shape[:d0])
+            dst = next((i for i in range(n.ndim) if n.shape[i] == a0.shape[d0] and math.prod(n.shape[:i]) == before), None)
+            if dst is None:
+                return f"reshape from {list(a0.shape)} to {list(n.shape)} mixes axis {d0}"
+            ax[n.hash] = dst
+        elif n.op == "roll":
+            if n.attr("axis") == d0:
+                return f"roll couples elements along axis {d0}"
+            ax[n.hash] = d0
+        elif n.op == "slice":
+            starts, steps = n.attr("starts"), n.attr("steps")
+            if not (starts[d0] == 0 and steps[d0] == 1 and n.shape[d0] == a0.shape[d0]):
+                return f"slice cuts across axis {d0}"
+            ax[n.hash] = d0
+        elif n.op == "concat":
+            if n.attr("axis") == d0:
+                return f"concat joins along axis {d0}"
+            ax[n.hash] = d0
+        elif n.op == "take":
+            table, idx = n.args
+            tax = n.attr("axis")
+            if table.hash in ax and ax[table.hash] == tax:
+                return f"take indexes into the sharded table axis {tax}"
+            if table.hash in ax and idx.hash in ax:
+                return "take shards both table and indices"
+            if table.hash in ax:
+                td = ax[table.hash]
+                ax[n.hash] = td if td < tax else td + idx.ndim - 1
+            else:
+                ax[n.hash] = tax + ax[idx.hash]
+        elif n.op == "contract":
+            A, B = n.args
+            if (A.hash in ax and ax[A.hash] == 1) or (B.hash in ax and ax[B.hash] == 0):
+                return "contract couples the inner contracted axis"
+            if A.hash in ax and B.hash in ax:
+                return "contract shards both operands"
+            ax[n.hash] = 0 if A.hash in ax else 1
+        elif n.op == "reduce":
+            axes, op = n.attr("axes"), n.attr("reducer")
+            if d0 in axes:
+                if n.dtype.kind == "fixed" and op == "mul":
+                    return "fixed-point multiplication reduce is not associative"
+                reduced[n.hash] = f"reduce({op})"
+            else:
+                kept = [i for i in range(a0.ndim) if i not in axes]
+                ax[n.hash] = kept.index(d0)
+        elif n.op in ("argmin", "argmax"):
+            if d0 == n.attr("axis"):
+                reduced[n.hash] = n.op
+            else:
+                ax[n.hash] = d0 if d0 < n.attr("axis") else d0 - 1
+        elif n.op == "loop":
+            return "loop couples state across the sharded axis"
+    return f"input {in_idx} axis {req_ax} does not reach any shardable output"
+
+
+def _search_specs(g: Graph, N: int, req: tuple[int, int] | None = None) -> list[ShardSpec]:
+    per_out = [_output_options(o, N) for o in g.outputs]
+    found: list[ShardSpec] = []
+
+    def dfs(j: int, acc: list[tuple]):
+        if len(found) >= 16:
+            return
+        if j == len(per_out):
+            if (sp := _try_build_spec(g, N, acc, req)) is not None:
+                found.append(sp)
+            return
+        for opt in per_out[j]:
+            acc.append(opt)
+            dfs(j + 1, acc)
+            acc.pop()
+
+    dfs(0, [])
+    return found
+
+
+def analyze_shards(g: Graph, axis: int | None = None) -> ShardSpec | None:
+    """Find a verified data-parallel or associative map-reduce decomposition of `g`.
+
+    When `axis` is given, it names an axis of the first non-scalar input and raises
+    `IRError` naming the coupling operation if that axis cannot be sharded.
+    When `axis` is None, returns the widest independent decomposition, or None.
+    """
+    score = lambda sp: (sum(o.kind in ("slice", "reduce", "arg") for o in sp.outputs),  # noqa: E731
+                        sp.extent, -sp.replicated_bytes, -sp.primary_axis)
+    if axis is not None:
+        first = next((i for i, (_, s) in enumerate(g.inputs) if len(s) > 0), None)
+        if first is None:
+            raise IRError(f"cannot shard axis {axis}: the graph has no tensor inputs")
+        shape = g.inputs[first][1]
+        if not -len(shape) <= axis < len(shape):
+            raise IRError(f"cannot shard axis {axis}: outside a {len(shape)}-dimensional input")
+        req_ax = axis % len(shape)
+        N = shape[req_ax]
+        if N < 2:
+            raise IRError(f"cannot shard axis {req_ax}: length is {N}, need at least 2")
+        specs = _search_specs(g, N, req=(first, req_ax))
+        if not specs:
+            raise IRError(f"cannot shard axis {req_ax}: {_explain_coupling(g, first, req_ax)}")
+        return max(specs, key=score)
+
+    extents = sorted({s for _, sh in g.inputs for s in sh if s >= 2}, reverse=True)
+    best: ShardSpec | None = None
+    for N in extents:
+        if best is not None and N < best.extent and all(o.kind in ("slice", "reduce", "arg", "const") for o in best.outputs):
+            break
+        for sp in _search_specs(g, N):
+            if best is None or score(sp) > score(best):
+                best = sp
+    return best
 
 
 __all__ = [n for n in dir() if not n.startswith("_") and n not in ("annotations", "np", "math", "json", "base64", "hashlib")]
