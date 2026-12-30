@@ -1,21 +1,14 @@
 # Fabric Router
 
-Capability-, thermal-, latency-, and budget-aware scheduler that decides *where* each JIT-compiled stage executes across available local, LAN, FPGA, browser-ring, and cloud hardware.
-
-## State
-- Live hardware catalog containing discovered/registered execution targets, their capabilities (`metal`, `cuda`, `fpga`, `fp64`, `webgpu`, `cpu`), memory headroom, thermal/load status, interconnect bandwidth, and cost policy.
+Decides where a program runs.
 
 ## Capabilities
-- Match IR stage requirements (such as strict hardware `f64`, bitwise gate density, VRAM footprint, or low-latency streaming) against eligible backends.
-- Honor explicit user or `sel` `via` directives (e.g., `via metal`, `via fpga`, `via colab`, `via browser-ring(peers=4)`) while providing automatic cost/latency placement under `via auto`.
-- Enforce thermal and load admission thresholds on local machines (shedding or queueing work away from hot laptops onto desktop workstations, attached FPGAs, or opt-in cloud burst nodes).
-- Partition large pipeline or map-reduce stages across multi-node topologies (such as memory-weighted ring shards across LAN Macs or WebRTC browser peers).
-
-## Interfaces
-- **exposes:** `route(ir_graph, policy) -> ExecutionPlan` mapping each stage to concrete target endpoints and transport links.
-- **depends on:** [ir](ir.md) cost metadata and live telemetry from [backends](backends.md).
+- `via` names a backend: `cpu`, `metal-f32` or `metal-df64` (`metal` is short for `metal-df64`).
+- `via="auto"` (the default) uses `metal-df64` when a GPU is present and the graph does at least 4 million element operations, and the CPU otherwise. For a solve, `sel2metal`'s own rule decides.
+- Under `auto`, a GPU failure is retried on the CPU, and the Witness notes the failure.
+- Load, heat and memory admission; budgets; LAN, cloud and browser targets [not-implemented: there is one machine and one process]
 
 ## Invariants
-- Never routes strict-precision workloads (such as `f64` or exact `GF(p)`) onto a backend that silently downcasts below requested precision unless explicitly permitted by policy.
-- Never routes data off the local network (to cloud runtimes or external WebRTC signaling) unless explicitly authorized by the active `via` policy and remaining budget.
-- Never dispatches onto a thermally throttled or disk/memory-starved local node when a healthy alternative or queue slot exists.
+- A named backend is used or the call fails. It is never swapped for another.
+- `auto` never chooses `metal-f32`: float32 is used only when asked for by name.
+- Running a program opens no network connection.

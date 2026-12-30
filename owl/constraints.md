@@ -1,20 +1,23 @@
 # Constraints
 
-## Architecture & Separation of Concerns
-- **What vs. How (`sel` alignment):** Programs declare *what* is computed; placement, target lowering, and topology (`via metal`, `via fpga`, `via colab`, `via browser-ring`, or `via auto`) remain strictly orthogonal so changing hardware never requires rewriting program logic.
-- **No central bottleneck required:** Peer-to-peer browser ring topologies must operate without routing tensor payloads through a central relay server after WebRTC peer establishment.
-- **Fast FPGA turnaround:** Prefer microsecond configuration of pre-synthesized FPGA overlays over full RTL place-and-route during interactive dispatch; reserve full bitstream synthesis for offline or cached compilation.
+## Separation of concerns
+- A program says *what* is computed. Where it runs is an argument of the call, never part of the program.
+- ocompute contains no compiler. A language feature that is missing is added to `sel` first, then to `sel2metal` and `sel2rtl`.
 
-## Security & Network Boundaries
-- **Explicit off-LAN consent:** Local LAN targets (discovered or managed via Command Center) execute strictly on the local network by default. Bursting to external cloud runtimes (such as Google Colab) or public WebRTC signaling must be opt-in via explicit `via` policy and budget caps.
-- **Sandboxed kernel execution:** Untrusted or peer-contributed workloads in browser rings execute exclusively inside browser WebGPU / WebAssembly sandboxes with explicit memory and step quotas.
-- **Zero credential leakage:** Backend drivers and Witness records must never serialize API keys, SSH material, or environment secrets into logs, artifacts, or peer messages.
+## Correctness
+- A cached kernel never answers for data, shapes or constants it was not compiled for.
+- Every backend is held to the `cpu` backend, and the `cpu` backend to the `sel` interpreter, in CI.
+- Each of those checks is shown to fail when a fault is planted.
 
-## Thermal, Memory & Cost Guardrails
-- **Thermal & memory admission:** Local dispatches must respect node headroom (CPU load, GPU/MPS memory pressure, thermal throttling state, and disk free space) rather than overloading host machines.
-- **Spend & credit budgets:** Cloud/Colab and paid compute backends must enforce explicit per-run and per-session compute-unit / time budgets with automatic teardown on completion or idle timeout.
-- **Exclusive hardware locking:** Non-shareable physical devices (such as USB/JTAG-attached FPGAs) must be protected by atomic exclusive locks so concurrent jobs never collide on serial or DMA channels.
+## Network and secrets
+- Running a program opens no network connection. Any later backend that leaves the machine is off unless the caller names it, and one that leaves the LAN also needs a budget [not-implemented: no such backend exists]
+- No credential or environment variable is written to a Witness, a log or a cache.
 
-## Dependencies & Compatibility
-- Core IR, Witness monad, and router must remain lightweight with minimal required dependencies; hardware toolchains (MLX, JAX/CUDA, `openFPGALoader`/Verilator, WebGPU/WebRTC runtime) load lazily as optional backend plugins.
-- All `owl/` specification filenames must remain lowercase Markdown.
+## Shared hardware
+- A device that cannot be shared, such as an FPGA on USB, is locked for the length of a run [not-implemented: no such backend exists]
+- A peer's program runs only inside a browser's WebGPU or WebAssembly sandbox, with limits on memory and steps [not-implemented: no peer backend exists]
+
+## Dependencies
+- Running needs Python 3.10 or later and NumPy. Building needs a C++20 compiler and `make`, and on Linux OpenBLAS, LAPACK and zlib.
+- `sel` and JAX are optional, for verification.
+- Specification file names are lowercase Markdown.

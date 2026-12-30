@@ -2,6 +2,8 @@
 
 Decentralized execution of a partitioned compute graph across peer-to-peer browser nodes using WebRTC data channels and WebGPU compute shaders with no central data coordinator.
 
+[not-implemented: step 4 of the order of work in [product](../product.md); everything below is design]
+
 ## Flow
 1. Participating browser nodes exchange lightweight WebRTC session descriptions via an initial bootstrap room (LAN or opt-in signaling) and establish direct binary `RTCDataChannel` links arranged in a logical ring (`Peer 0 -> Peer 1 -> ... -> Peer N-1 -> Peer 0`).
 2. Each peer advertises its WebGPU adapter limits (max buffer size, `shader-f16` support, workgroup limits) around the ring.

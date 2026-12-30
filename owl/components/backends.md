@@ -1,21 +1,21 @@
 # Backends
 
-Uniform runtime execution contract abstracting local CPUs/GPUs, LAN cluster nodes, FPGAs, burst cloud GPUs, and peer-to-peer browser WebGPU rings.
-
-## State
-- Per-backend device handles, buffer pools, exclusive hardware locks (for serial/JTAG/FIFO FPGAs), and active peer channel tables (for WebRTC browser rings).
+| Backend | Numbers | Machine | State |
+|---|---|---|---|
+| `cpu` | float64 | macOS (Accelerate), Linux (OpenBLAS) | built |
+| `metal-df64` | double-float, about 48 bits | Apple Silicon | built |
+| `metal-f32` | float32 | Apple Silicon | built |
+| `sel` | float64, by the `sel` interpreter on JAX | anywhere `selection-calculus` is installed | built, for checking only |
+| `cuda-*` | float64, double-float, float32 | NVIDIA | [not-implemented: not linked, and no card to test on] |
+| `webgpu-f32` | float32 | browsers, Dawn | [not-implemented: not linked] |
+| `rtl` | fixed point | Verilog simulator, FPGA | [not-implemented: needs `sel2rtl` and its sidecar] |
+| LAN, cloud, browser ring | | | [not-implemented: step 4 of the order of work] |
 
 ## Capabilities
-- **Local & LAN Native Backends:** Execute JIT artifacts on local CPU/Metal/CUDA or dispatch across LAN nodes (integrating cleanly with Command Center's SSH job runner and pollable queue).
-- **FPGA Backend:** Acquire exclusive board lock, verify or flash base overlay bitstream when needed, stream Tier-1 overlay configuration frames and input vectors over USB-FIFO / LiteEth UDP / PCIe DMA, and read back hardware cycle counters and output buffers.
-- **Cloud Burst Backend (Opt-In):** Lease or connect to remote GPU runtimes (such as Google Colab A100/L4), track compute-unit burn rate, stream compiled JAX/CUDA stages, and auto-disconnect on idle or budget limit.
-- **Browser Ring Backend:** Join peer browser tabs/devices over WebRTC binary `RTCDataChannel`s arranged in a logical ring (no central tensor relay), JIT-compile WGSL/WASM modules in each peer's WebGPU context, and forward intermediate activations hop-by-hop around the ring.
-
-## Interfaces
-- **exposes:** `probe() -> TargetTelemetry`, `compile_target()`, and `execute(artifact, inputs) -> RawExecutionResult` (outputs + timing, device ID, precision, cycle/energy telemetry).
-- **depends on:** Optional host hardware runtimes loaded on demand.
+- `ocompute build` compiles `sel2metal` at a pinned commit into one shared library. It downloads that commit from GitHub, or uses a checkout named by `--sel2metal`.
+- `ocompute info` lists each backend and, for one that cannot run, the reason.
 
 ## Invariants
-- Every non-shareable physical device (such as a USB-attached FPGA) is guarded by an atomic lock so two dispatches never interleave on the wire.
-- Browser ring peers reconfigure or fail cleanly with retryable stage errors when a tab disconnects mid-ring rather than hanging indefinitely.
-- Missing optional SDKs disable only that specific backend without breaking core `ocompute` imports.
+- Only `ocompute build` uses the network.
+- Importing `ocompute` needs only NumPy. A missing library or a missing `sel` disables what needs it, and the error names the command that fixes it.
+- Calls from several threads are safe; they run one at a time.

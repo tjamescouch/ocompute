@@ -1,18 +1,30 @@
 # ocompute
 
-An omni-JIT compilation and heterogeneous dispatch library that just-in-time lowers hardware-neutral mathematical programs onto CPUs, Metal/CUDA GPUs, FPGAs, cloud runtimes, and peer-to-peer browser rings inside a composable Witness monad.
+Runs one Selection Calculus (`.sel`) program on whatever hardware is present: it compiles the program when it is called, reuses the compiled kernel when that is safe, and returns the answer with a record of how it was made.
+
+ocompute is the runtime of [omnicompile](https://github.com/tjamescouch/omnicompile). The compilers are `sel`, `sel2metal` and `sel2rtl`; ocompute drives them and contains no compiler of its own.
 
 ## Components
-- [ir](components/ir.md) - Domain-polymorphic intermediate representation spanning tensors, semirings, finite fields, bitwise logic, and variational objectives
-- [omni-jit](components/omni-jit.md) - Tiered just-in-time compiler lowering IR graphs on the fly into device-native shaders, kernels, or microsecond FPGA overlay configurations
-- [fabric-router](components/fabric-router.md) - Telemetry-, latency-, and budget-aware scheduler matching JIT-compiled stages to available compute targets
-- [backends](components/backends.md) - Uniform runtime drivers for local GPUs, FPGAs, burst cloud accelerators, and WebRTC/WebGPU browser rings
-- [witness-monad](components/witness-monad.md) - Monadic computation and provenance container integrating directly with Selection Calculus (`sel`)
+- [ir](components/ir.md) - The lowered graph ocompute runs, and the fingerprint that says when two graphs are the same
+- [omni-jit](components/omni-jit.md) - Lowers on every call, compiles on the first, and reuses the kernel after that
+- [fabric-router](components/fabric-router.md) - Chooses the device, and says why
+- [backends](components/backends.md) - The devices a program can run on
+- [witness-monad](components/witness-monad.md) - The answer, how it was made, and how far to trust it
 
 ## Behaviors
-- [jit-and-dispatch](behaviors/jit-and-dispatch.md) - Tracing/lowering a program at call time, caching compiled artifacts, routing to healthy hardware, and returning a Witness
-- [browser-ring-execution](behaviors/browser-ring-execution.md) - JIT-shipping WGSL/WASM kernels across peer-to-peer browser nodes in a decentralized ring topology
-- [cross-hardware-verification](behaviors/cross-hardware-verification.md) - Auditing or dual-executing critical stages across independent backends to certify result trustworthiness
+- [jit-and-dispatch](behaviors/jit-and-dispatch.md) - One call, from source text to Witness
+- [cross-hardware-verification](behaviors/cross-hardware-verification.md) - Running the program a second way and comparing
+- [browser-ring-execution](behaviors/browser-ring-execution.md) - Splitting a program across browsers [not-implemented: see there]
+
+## Order of work
+1. **Local JIT:** CPU and Metal in one process, with verification. Built.
+2. **More devices:** CUDA, then WebGPU, through the backends `sel2metal` already has.
+3. **Silicon:** `sel2rtl` Verilog, simulated first and then on a board.
+4. **More than one machine:** LAN, browsers, cloud.
+
+## Omnicompile stages
+- Stages 1 to 3 apply (specification, CPU, GPU).
+- Stage 4 (silicon) and stage 5 (browser) apply [not-implemented: steps 2 and 3 of the order of work]
 
 ## Constraints
 See [constraints.md](constraints.md).

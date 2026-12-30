@@ -1,25 +1,20 @@
 # IR
 
-Hardware-neutral, domain-polymorphic intermediate representation capturing *what* mathematical or logical transformation is computed independently of target silicon.
+The graph a program becomes once its data is known. It is `sel2metal`'s ranked-tensor SSA graph; ocompute defines no second one.
 
 ## State
-- Content-addressed directed acyclic (and structured loop/scan) compute graphs parameterized by abstract algebraic carrier types and tensor/stream shapes.
-- Algebraic domain descriptors:
-  - Floating-point and fixed-point real/complex fields (`f16`, `bf16`, `f32`, `f64`, fixed `Q(m,n)`)
-  - Exact prime/extension finite fields `GF(p)` and dual rings `GF(p)[e]/(e^2)` (supporting symbolic fingerprinting and algebraic differentiation)
-  - Arbitrary semirings and quantales `(S, ⊕, ⊗)` (supporting linear DSP, tropical min-plus dynamic programming, and fuzzy max-min morphology from a single combinator)
-  - Bitwise Boolean / SWAR lattices (`u1`, packed `u64` bit-planes, LFSR stochastic streams)
-  - Variational / `sel` selection nodes (`argmin`, `argmax`, expectation, integral/sum reductions)
+- One graph per evaluated definition: operations, shapes, constants, named inputs and outputs, with recurrences as nested graphs.
+- A 128-bit fingerprint of each graph.
 
 ## Capabilities
-- Trace high-level declarative expressions (Python / `@omnijit` functions or `sel` ASTs) into canonical, immutable IR graphs.
-- Perform target-independent algebraic simplifications, operator fusion, shape/precision inference, and deterministic structural hashing.
-- Partition composite graphs into pipeline or data-parallel stages annotated with compute intensity, memory footprint, precision requirements (e.g., strict `f64` or exact `GF(p)`), and communication volume.
-
-## Interfaces
-- **exposes:** Canonical IR graph construction, algebraic rewrite passes, content-hash keys, and stage cost metadata.
-- **depends on:** Pure core data structures only (zero hardware SDK dependencies).
+- Lower `.sel` source and its data to graphs. Shapes, recurrences and derivatives are resolved here.
+- Fingerprint everything that affects the result except the values of named inputs: every operation and its attributes, every shape, every constant bit for bit, every input's name and shape, and nested graphs in full.
+- Tensors of floating-point numbers.
+- Finite fields `GF(p)`, arbitrary semirings, packed bit-planes and fixed-point carriers [not-implemented: `sel` has one number type]
+- Tracing Python functions into a program [not-implemented: programs are `.sel` text]
+- Splitting one graph into stages for several devices [not-implemented: a graph runs whole on one device]
 
 ## Invariants
-- Semantic equivalence: two graphs with identical canonical hashes denote the same mathematical function for a given carrier domain.
-- No hardware placement, device pointers, or transport details exist inside IR nodes.
+- Two graphs with the same fingerprint compute the same function of their named inputs.
+- **A data value that the compiler baked into the graph is part of the fingerprint.** `sel2metal` turns scalar data, and expressions that depend only on data, into constants when that helps, so source text and shapes alone do not identify a kernel.
+- No device, pointer or transport detail is in a graph.

@@ -1,12 +1,24 @@
 # Cross-Hardware Verification
 
-Certifying numerical or algebraic trustworthiness of heterogeneous acceleration by checking results across independent hardware backends or probabilistic algebraic witnesses.
+Runs the same program a second way and compares the answers.
 
 ## Flow
-1. A caller invokes `.verify()` on a `Witness[T]` (or runs under a high-trust `via` policy such as `via (fpga, verify=metal)`).
-2. For exact finite-field or polynomial IR graphs (`GF(p)`), [omni-jit](../components/omni-jit.md) evaluates Schwartz-Zippel random point fingerprints on an independent reference backend and bounds failure probability `<= (d/p)^K`.
-3. For floating-point / PDE / optimization IR graphs, `ocompute` either re-evaluates the final objective/residual on a higher-precision backend (e.g., Colab A100 hardware `f64` or CPU `f64`) or spot-checks sampled slices across two distinct architectures.
-4. [witness-monad](../components/witness-monad.md) records agreement status (`AGREE` within tolerance vs. `DISAGREE` with max discrepancy norm) directly inside the returned `Witness`.
+1. The caller uses `w.verify("cpu")`, or passes `verify="cpu"` to the call.
+2. The same source, data and seed run on the second backend.
+3. Each evaluated value is compared element by element. Each solve is compared by whether it succeeded and by its objective, because two correct solvers can stop at different, equally good points.
+4. The comparison is added to the evidence as `AGREE` or `DISAGREE`, with the largest difference and the tolerance.
+
+## Tolerances
+A share of `max(1, |reference|)`: `1e-10` for values and `1e-7` for objectives, or `1e-5` for both if either side is float32. A caller can pass another. These are the figures of omnicompile's `compare-targets`.
+
+## How independent each check is
+- `cpu` against Metal: separate kernels and arithmetic, but the same parser, lowering and derivatives. It catches faults in code generation and precision.
+- `sel` against either: separately written throughout. It catches faults in lowering too.
 
 ## Failure Modes
-- **Silent precision loss or hardware bit-flip (e.g., overclocked GPU or timing-violating FPGA bitstream):** Discrepancy exceeds tolerance; the Witness explicitly flags `DISAGREE`, quarantines any promoted Tier-2 cache entry, and optionally returns the verified reference result.
+- **The answers differ:** `DISAGREE`. The first answer is still returned, and `trust` shows the disagreement.
+- **A value is not finite on one side only:** `DISAGREE`.
+- **The second backend cannot run the program:** the error is raised. It is never counted as agreement.
+- **Random draws:** `sel` and `sel2metal` draw different numbers for everything except `rng`, `rngstep` and `rngunit`, so checking such a program against `sel` reports `DISAGREE`.
+
+Schwartz-Zippel fingerprints for finite fields [not-implemented: no finite-field carrier]
