@@ -61,6 +61,11 @@ def parse_via(text: "str | Policy | None") -> Policy:
         if names:
             raise IRError(f"via {head}: options are key=value, got {names[0]!r}")
         names = [head]
+    if head == "shard" and "k" in opts:
+        k = opts.pop("k")
+        if len(names) != 1 or not isinstance(k, int) or isinstance(k, bool) or k < 2:
+            raise IRError(f"via shard: k must be an integer >= 2 repeating one target, got {k!r}")
+        names = names * k
     if not names or (head in ("pipeline", "shard") and len(names) < 2) or (not head and len(names) != 1):
         raise IRError(f"cannot read the via policy {text!r}")
     for flag in ("strict", "downcast"):

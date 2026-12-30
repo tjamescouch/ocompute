@@ -3,7 +3,7 @@
 Splitting an independent batch or associative reduction axis of one compute graph across multiple execution targets concurrently, and reassembling or folding partial shard outputs into a single Witness.
 
 ## Flow
-1. The caller invokes an `@omnijit` function under a `shard(...)` `via` policy naming two or more targets (such as `shard(metal, cpu)`, `shard(metal, cpu, weights=speed)`, `shard(lan-studio, metal, weights=memory)`, or `shard(metal, cpu, axis=0)`).
+1. The caller invokes an `@omnijit` function under a `shard(...)` `via` policy naming two or more targets (such as `shard(metal, cpu)`, `shard(cpu, k=4)`, `shard(metal, cpu, weights=speed)`, `shard(lan-studio, metal, weights=memory)`, or `shard(metal, cpu, axis=0)`).
 2. [ir](../components/ir.md) traces axis independence from inputs to outputs to select a shardable extent `N >= 2` (honoring an explicit `axis` on the first sharded input when given, or picking the widest independent axis otherwise), identifying which inputs slice along that extent, which inputs replicate whole, and how each output reassembles:
    - **sliced** along a mapped output axis (concatenated in shard order),
    - **reduced** over the sharded axis by an associative reducer (`add`, `mul`, `min`, `max`, `and`, `or`, `xor`) or index selection (`argmin`, `argmax`), or

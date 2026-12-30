@@ -11,6 +11,9 @@ from ..ir import Graph
 from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry
 from .cpu import run_program
 
+FLUSH = 256  # bound the lazy graph of a long loop without splitting ~200-step stencils
+WARM_BYTES = 64 << 20
+
 
 class MetalBackend(Backend):
     name = "metal"
@@ -49,14 +52,42 @@ class MetalBackend(Backend):
         mx = self._load()
         packed = swar.packable(g)
         p = lower(swar.rewrite(g) if packed else g, "metal")
-        fns = {k.name: mx.fast.metal_kernel(name=f"oc_{g.hash[:16]}_{k.name}", input_names=[f"b{i}" for i in range(len(k.reads))],
-                                            output_names=["out"], header=p.header, source=k.source) for k in p.kernels()}
+        specs = {}
+        with self.lock, mx.stream(mx.gpu):
+            warm = []
+            zeros: dict[tuple[int, object], object] = {}
+            for k in p.kernels():
+                fn = mx.fast.metal_kernel(
+                    name=f"oc_{g.hash[:16]}_{k.name}",
+                    input_names=[f"b{i}" for i in range(len(k.reads))],
+                    output_names=["out"],
+                    header=p.header,
+                    source=k.source,
+                )
+                out_dt = getattr(mx, p.buffers[k.write].dtype.storage.name)
+                specs[k.name] = (fn, (k.size, 1, 1), (min(k.size, 256), 1, 1), [(k.size,)], [out_dt])
+                read_bytes = sum(p.buffers[r].size * p.buffers[r].dtype.storage.itemsize for r in k.reads)
+                if read_bytes <= WARM_BYTES:
+                    ins = []
+                    for r in k.reads:
+                        buf = p.buffers[r]
+                        dt = getattr(mx, buf.dtype.storage.name)
+                        key = (buf.size, dt)
+                        if key not in zeros:
+                            zeros[key] = mx.zeros((buf.size,), dtype=dt)
+                        ins.append(zeros[key])
+                    warm.append(fn(inputs=ins, grid=(1, 1, 1), threadgroup=(1, 1, 1), output_shapes=[(1,)], output_dtypes=[out_dt])[0])
+            if warm:
+                try:
+                    mx.eval(*warm)
+                except RuntimeError as e:
+                    raise BackendError(f"metal: {e}") from None
         src = p.header + "\n".join(f"// {k.name}\n{k.source}" for k in p.kernels())
-        return Artifact(self.name, g.hash, tier, "metal-swar64-jit" if packed else self.label, (p, fns, packed), src, time.perf_counter() - t0)
+        return Artifact(self.name, g.hash, tier, "metal-swar64-jit" if packed else self.label, (p, specs, packed), src, time.perf_counter() - t0)
 
     def execute(self, art: Artifact, inputs) -> RawResult:
         mx = self._load()
-        p, fns, packed = art.payload
+        p, specs, packed = art.payload
         if packed:
             inputs = [swar.pack(a) for a in inputs]
         with self.lock, mx.stream(mx.gpu):
@@ -68,11 +99,10 @@ class MetalBackend(Backend):
 
             def call(k, reads, _):
                 nonlocal pending
-                out = fns[k.name](inputs=reads, grid=(k.size, 1, 1), threadgroup=(min(k.size, 256), 1, 1),
-                                  output_shapes=[(k.size,)],
-                                  output_dtypes=[getattr(mx, p.buffers[k.write].dtype.storage.name)])[0]
+                fn, grid, tg, shapes, dtypes = specs[k.name]
+                out = fn(inputs=reads, grid=grid, threadgroup=tg, output_shapes=shapes, output_dtypes=dtypes)[0]
                 pending += 1
-                if pending % 64 == 0:  # bound the lazy graph of a long loop
+                if pending % FLUSH == 0:  # bound the lazy graph of a long loop
                     mx.eval(out)
                 return out
 

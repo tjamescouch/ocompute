@@ -24,6 +24,16 @@ CC_TIMEOUT = 60
 GRAIN = 1 << 14  # fewer elements than this are not worth a second thread
 
 
+def _reads_counter(steps, counter: int) -> bool:
+    for s in steps:
+        if isinstance(s, Kernel):
+            if counter in s.reads:
+                return True
+        elif _reads_counter(s.body, counter):
+            return True
+    return False
+
+
 def run_program(p: Program, inputs, alloc, call) -> list:
     """Walk a Program. `alloc(buffer, data)` makes a buffer; `call(kernel, bufs)` runs one."""
     env = [alloc(b, inputs[b.input] if b.input is not None else b.init) for b in p.buffers]
@@ -33,8 +43,10 @@ def run_program(p: Program, inputs, alloc, call) -> list:
             if isinstance(s, Kernel):
                 env[s.write] = call(s, [env[r] for r in s.reads], env[s.write])
             else:
+                need_t = _reads_counter(s.body, s.counter)
                 for t in range(s.steps):
-                    env[s.counter] = alloc(p.buffers[s.counter], np.array([t], np.int32))
+                    if need_t:
+                        env[s.counter] = alloc(p.buffers[s.counter], np.array([t], np.int32))
                     walk(s.body)
                     for a, b in s.swaps:
                         env[a], env[b] = env[b], env[a]
