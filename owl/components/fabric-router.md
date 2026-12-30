@@ -9,7 +9,7 @@ Capability-, thermal-, latency-, and budget-aware scheduler that decides *where*
 - Match IR stage requirements (such as strict hardware `f64`, bitwise gate density, VRAM footprint, or low-latency streaming) against eligible backends.
 - Honor explicit user or `sel` `via` directives (e.g., `via metal`, `via fpga`, `via colab`, `via browser-ring(peers=4)`) while providing automatic cost/latency placement under `via auto`.
 - Enforce thermal and load admission thresholds on local machines (shedding or queueing work away from hot laptops onto desktop workstations, attached FPGAs, or opt-in cloud burst nodes).
-- Partition large pipeline or map-reduce stages across multi-node topologies (such as memory-weighted ring shards across LAN Macs or WebRTC browser peers). [partial: pipelines only, split evenly or by speed; no map-reduce and no split by memory]
+- Partition large pipeline, data-parallel, or associative map-reduce stages across multi-target topologies (`pipeline(...)` and `shard(...)`), weighted evenly, by throughput (`weights=speed`), or by probed free memory (`weights=memory`), while capping shards to each target's memory headroom. [partial: inside a single WebRTC browser ring, peers still run pipeline stages rather than in-ring allreduce]
 
 ## Interfaces
 - **exposes:** `route(ir_graph, policy) -> ExecutionPlan` mapping each stage to concrete target endpoints and transport links.
