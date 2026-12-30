@@ -1,0 +1,18 @@
+# ocompute
+
+An omni-JIT compilation and heterogeneous dispatch library that just-in-time lowers hardware-neutral mathematical programs onto CPUs, Metal/CUDA GPUs, FPGAs, cloud runtimes, and peer-to-peer browser rings inside a composable Witness monad.
+
+## Components
+- [ir](components/ir.md) - Domain-polymorphic intermediate representation spanning tensors, semirings, finite fields, bitwise logic, and variational objectives
+- [omni-jit](components/omni-jit.md) - Tiered just-in-time compiler lowering IR graphs on the fly into device-native shaders, kernels, or microsecond FPGA overlay configurations
+- [fabric-router](components/fabric-router.md) - Telemetry-, latency-, and budget-aware scheduler matching JIT-compiled stages to available compute targets
+- [backends](components/backends.md) - Uniform runtime drivers for local GPUs, FPGAs, burst cloud accelerators, and WebRTC/WebGPU browser rings
+- [witness-monad](components/witness-monad.md) - Monadic computation and provenance container integrating directly with Selection Calculus (`sel`)
+
+## Behaviors
+- [jit-and-dispatch](behaviors/jit-and-dispatch.md) - Tracing/lowering a program at call time, caching compiled artifacts, routing to healthy hardware, and returning a Witness
+- [browser-ring-execution](behaviors/browser-ring-execution.md) - JIT-shipping WGSL/WASM kernels across peer-to-peer browser nodes in a decentralized ring topology
+- [cross-hardware-verification](behaviors/cross-hardware-verification.md) - Auditing or dual-executing critical stages across independent backends to certify result trustworthiness
+
+## Constraints
+See [constraints.md](constraints.md).

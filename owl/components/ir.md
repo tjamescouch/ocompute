@@ -1,0 +1,25 @@
+# IR
+
+Hardware-neutral, domain-polymorphic intermediate representation capturing *what* mathematical or logical transformation is computed independently of target silicon.
+
+## State
+- Content-addressed directed acyclic (and structured loop/scan) compute graphs parameterized by abstract algebraic carrier types and tensor/stream shapes.
+- Algebraic domain descriptors:
+  - Floating-point and fixed-point real/complex fields (`f16`, `bf16`, `f32`, `f64`, fixed `Q(m,n)`)
+  - Exact prime/extension finite fields `GF(p)` and dual rings `GF(p)[e]/(e^2)` (supporting symbolic fingerprinting and algebraic differentiation)
+  - Arbitrary semirings and quantales `(S, ⊕, ⊗)` (supporting linear DSP, tropical min-plus dynamic programming, and fuzzy max-min morphology from a single combinator)
+  - Bitwise Boolean / SWAR lattices (`u1`, packed `u64` bit-planes, LFSR stochastic streams)
+  - Variational / `sel` selection nodes (`argmin`, `argmax`, expectation, integral/sum reductions)
+
+## Capabilities
+- Trace high-level declarative expressions (Python / `@omnijit` functions or `sel` ASTs) into canonical, immutable IR graphs.
+- Perform target-independent algebraic simplifications, operator fusion, shape/precision inference, and deterministic structural hashing.
+- Partition composite graphs into pipeline or data-parallel stages annotated with compute intensity, memory footprint, precision requirements (e.g., strict `f64` or exact `GF(p)`), and communication volume.
+
+## Interfaces
+- **exposes:** Canonical IR graph construction, algebraic rewrite passes, content-hash keys, and stage cost metadata.
+- **depends on:** Pure core data structures only (zero hardware SDK dependencies).
+
+## Invariants
+- Semantic equivalence: two graphs with identical canonical hashes denote the same mathematical function for a given carrier domain.
+- No hardware placement, device pointers, or transport details exist inside IR nodes.
