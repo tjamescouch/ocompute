@@ -7,11 +7,11 @@ Tiered just-in-time compiler that specializes canonical IR graphs at runtime for
 - Background specialization queue for asynchronous tier-up compilation of hot kernels.
 
 ## Capabilities
-- **GPU Shader/Kernel JIT:** Lower IR at call time into Metal Shading Language / MLX graphs (Apple Silicon), CUDA / PTX / XLA kernels (NVIDIA local & Colab GPUs), or WebGPU WGSL shaders (browser nodes).
+- **GPU Shader/Kernel JIT:** Lower IR at call time into Metal Shading Language / MLX graphs (Apple Silicon), CUDA / PTX / XLA kernels (NVIDIA local & Colab GPUs), or WebGPU WGSL shaders (browser nodes). [partial: CUDA kernels have never run on an NVIDIA GPU; no JAX, PTX or XLA]
 - **CPU Vector/SWAR JIT:** Lower IR into vectorized native kernels (including 64-way bitwise SWAR packing for Boolean/cellular-automata workloads).
 - **Two-Tier FPGA Silicon JIT:**
-  - *Tier 1 (Overlay JIT — milliseconds):* Compile bitwise, finite-field, or streaming dataflow IR immediately into SRAM LUT/gate/routing configuration frames for a pre-flashed FPGA overlay fabric—zero place-and-route wait at call time.
-  - *Tier 2 (Background RTL Specialization — cached):* Optionally synthesize frequently executed hot IR subgraphs into dedicated Verilog bitstreams asynchronously in the background and swap them into the artifact cache once verified.
+  - *Tier 1 (Overlay JIT — milliseconds):* Compile bitwise, finite-field, or streaming dataflow IR immediately into SRAM LUT/gate/routing configuration frames for a pre-flashed FPGA overlay fabric—zero place-and-route wait at call time. [partial: runs in simulation; never run on a board]
+  - *Tier 2 (Background RTL Specialization — cached):* Optionally synthesize frequently executed hot IR subgraphs into dedicated Verilog bitstreams asynchronously in the background and swap them into the artifact cache once verified. [partial: Verilog is built and swapped in under simulation; no place and route, so none on a board]
 - Specialize kernels dynamically on runtime shapes, semiring operators, or finite-field moduli `p`, reusing cached binaries on subsequent calls with matching signatures.
 
 ## Interfaces

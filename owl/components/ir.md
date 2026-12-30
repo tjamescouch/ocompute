@@ -5,16 +5,16 @@ Hardware-neutral, domain-polymorphic intermediate representation capturing *what
 ## State
 - Content-addressed directed acyclic (and structured loop/scan) compute graphs parameterized by abstract algebraic carrier types and tensor/stream shapes.
 - Algebraic domain descriptors:
-  - Floating-point and fixed-point real/complex fields (`f16`, `bf16`, `f32`, `f64`, fixed `Q(m,n)`)
-  - Exact prime/extension finite fields `GF(p)` and dual rings `GF(p)[e]/(e^2)` (supporting symbolic fingerprinting and algebraic differentiation)
+  - Floating-point and fixed-point real/complex fields (`f16`, `bf16`, `f32`, `f64`, fixed `Q(m,n)`) [partial: no `bf16` or complex numbers]
+  - Exact prime/extension finite fields `GF(p)` and dual rings `GF(p)[e]/(e^2)` (supporting symbolic fingerprinting and algebraic differentiation) [partial: prime fields and their dual rings only, no extension fields]
   - Arbitrary semirings and quantales `(S, ⊕, ⊗)` (supporting linear DSP, tropical min-plus dynamic programming, and fuzzy max-min morphology from a single combinator)
   - Bitwise Boolean / SWAR lattices (`u1`, packed `u64` bit-planes, LFSR stochastic streams)
-  - Variational / `sel` selection nodes (`argmin`, `argmax`, expectation, integral/sum reductions)
+  - Variational / `sel` selection nodes (`argmin`, `argmax`, expectation, integral/sum reductions) [partial: `argmin`, `argmax` and reductions are IR nodes; expectations, integrals and solves run as `.sel` through sel2metal]
 
 ## Capabilities
-- Trace high-level declarative expressions (Python / `@omnijit` functions or `sel` ASTs) into canonical, immutable IR graphs.
+- Trace high-level declarative expressions (Python / `@omnijit` functions or `sel` ASTs) into canonical, immutable IR graphs. [partial: Python functions only; a `.sel` program is run by sel2metal, not turned into IR]
 - Perform target-independent algebraic simplifications, operator fusion, shape/precision inference, and deterministic structural hashing.
-- Partition composite graphs into pipeline or data-parallel stages annotated with compute intensity, memory footprint, precision requirements (e.g., strict `f64` or exact `GF(p)`), and communication volume.
+- Partition composite graphs into pipeline or data-parallel stages annotated with compute intensity, memory footprint, precision requirements (e.g., strict `f64` or exact `GF(p)`), and communication volume. [partial: pipeline stages only, no data-parallel split]
 
 ## Interfaces
 - **exposes:** Canonical IR graph construction, algebraic rewrite passes, content-hash keys, and stage cost metadata.

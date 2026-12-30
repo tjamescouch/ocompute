@@ -1,0 +1,297 @@
+"""Other machines: LAN nodes over SSH, and paid ones under a budget.
+
+Both speak to `python3 -m ocompute.worker` through a child process's pipes.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import pathlib
+import queue
+import shlex
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+from .. import wire
+from ..ir import Graph
+from .base import Artifact, Backend, BackendError, RawResult, Telemetry
+
+
+class _Pipe:
+    """A worker behind a command. One request at a time, each with a deadline."""
+
+    def __init__(self, command: list[str]):
+        self.command = command
+        self.proc: subprocess.Popen | None = None
+        self.answers: queue.Queue = queue.Queue()
+        self.err = None
+
+    def open(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        self.close()
+        self.err = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err)
+        except OSError as e:
+            raise BackendError(f"could not start the worker: {e.strerror}") from None
+        self.answers = queue.Queue()
+        threading.Thread(target=self._listen, args=(self.proc, self.answers), daemon=True).start()
+
+    @staticmethod
+    def _listen(proc, answers):
+        try:
+            while (m := wire.read(proc.stdout)) is not None:
+                answers.put(m)
+        except (ValueError, OSError, KeyError) as e:
+            answers.put(e)
+        answers.put(None)
+
+    def ask(self, head: dict, arrays=(), timeout: float = 60.0):
+        self.open()
+        end = time.monotonic() + timeout
+        failed = []
+
+        def send():  # a stalled link must not hold the caller past its deadline
+            try:
+                wire.write(self.proc.stdin, head, arrays)
+            except (OSError, ValueError) as e:
+                failed.append(e)
+
+        threading.Thread(target=send, daemon=True).start()
+        try:
+            got = self.answers.get(timeout=max(0.01, end - time.monotonic()))
+        except queue.Empty:
+            self.close()
+            raise BackendError(f"the worker did not answer in {timeout:.3g} s", retryable=True) from None
+        if got is None or isinstance(got, Exception):
+            said = self.said()
+            self.close()
+            raise BackendError(f"the worker stopped: {got or said or 'no message'}", retryable=True)
+        return got
+
+    def said(self) -> str:
+        self.err.seek(0)
+        lines = self.err.read()[-4000:].decode(errors="replace").strip().splitlines()
+        return lines[-1][:300] if lines else ""
+
+    def close(self):
+        p, self.proc = self.proc, None
+        if p:
+            p.kill()
+            p.wait()
+            for f in (p.stdin, p.stdout):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+        if self.err:
+            self.err.close()
+            self.err = None
+
+
+class RemoteBackend(Backend):
+    local = False
+    capabilities = frozenset({"remote", "fp64", "exact"})  # the far router keeps the precision rules
+    latency_s, ops_per_s, bytes_per_s = 5e-3, 3e11, 1e8
+
+    def __init__(self, name: str, command: list[str], timeout: float = 600.0, target: str | None = None):
+        super().__init__()
+        self.name = self.label = name
+        self.pipe, self.timeout, self.target = _Pipe(command), timeout, target
+        self._seen: tuple[float, Telemetry] | None = None
+
+    def probe(self) -> Telemetry:
+        with self.lock:
+            if self._seen and time.monotonic() - self._seen[0] < 5:
+                return self._seen[1]
+            try:
+                h, _ = self.pipe.ask({"op": "probe"}, timeout=20)
+                t = Telemetry(True, "", f"{self.name} ({', '.join(h['targets'])})", h["load"], h["mem_free"], h["disk_free"], h["throttled"])
+            except (BackendError, KeyError) as e:
+                t = Telemetry(False, f"no worker: {e}")
+            self._seen = (time.monotonic(), t)
+            return t
+
+    def compile(self, g: Graph, tier: int = 1) -> Artifact:
+        return Artifact(self.name, g.hash, tier, self.label, g, g.to_json())  # compiled, and cached, on the far side
+
+    def execute(self, art: Artifact, inputs) -> RawResult:
+        return self._ask(art, inputs, self.timeout)
+
+    def _ask(self, art, inputs, timeout) -> RawResult:
+        with self.lock:
+            h, outs = self.pipe.ask({"op": "run", "graph": art.source, "hash": art.ir_hash, "target": self.target}, inputs, timeout)
+        if not h.get("ok"):
+            raise BackendError(f"{self.name}: {h.get('error')}", retryable=bool(h.get("retryable")))
+        c = {"remote_wall_s": round(h["wall_s"], 6), **h["counters"]}
+        return RawResult(outs, h["kernel_s"], f"{self.name}: {h['device']}", h["precision"], c, h["notes"], f"{self.name}/{h['label']}")
+
+    def close(self):
+        self.pipe.close()
+
+
+# ---------------------------------------------------------------- the LAN
+
+_LAN = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fe80::/10", "fc00::/7")]
+_TAILSCALE = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+REGISTRY = pathlib.Path("~/.config/command-center/nodes.json").expanduser()
+
+
+def is_lan(ip: str) -> bool:
+    try:
+        a = ipaddress.ip_address(ip.partition("%")[0])
+    except ValueError:
+        return False
+    return any(a.version == n.version and a in n for n in _LAN) and not (a.version == 6 and a in _TAILSCALE)
+
+
+def lan_address(host: str) -> str:
+    """The verified LAN address of a node. Command Center's rule: a private
+    address, or one `.local` label that resolves to nothing else."""
+    if is_lan(host):
+        return host
+    label, _, rest = host.rstrip(".").partition(".")
+    if rest.lower() != "local" or not label:
+        raise BackendError(f"{host} is not a LAN address or a .local name")
+    try:
+        found = {r[4][0] for r in socket.getaddrinfo(host, 22, type=socket.SOCK_STREAM)}
+    except OSError:
+        raise BackendError(f"{host} does not resolve", retryable=True) from None
+    if not found or not all(is_lan(ip) for ip in found):
+        raise BackendError(f"{host} resolves outside the LAN")
+    return sorted(found, key=lambda ip: (":" in ip, ip))[0]
+
+
+def ssh_command(node: dict, registry: pathlib.Path, python: str) -> list[str]:
+    """Command Center's hardened SSH: pinned host keys, no config, no forwarding."""
+    host, port, user = str(node["host"]), int(node.get("port") or 22), str(node["user"])
+    if not user or user.startswith("-") or any(c.isspace() or c == "@" for c in user):
+        raise BackendError("this node's user name is not valid")
+    opts = {"BatchMode": "yes", "StrictHostKeyChecking": "yes", "UserKnownHostsFile": f'"{registry.parent / "known_hosts"}"', "GlobalKnownHostsFile": "/dev/null",
+            "HostKeyAlias": host if port == 22 else f"[{host}]:{port}", "ControlMaster": "no", "IdentitiesOnly": "yes", "PubkeyAuthentication": "yes",
+            "PasswordAuthentication": "no", "KbdInteractiveAuthentication": "no", "GSSAPIAuthentication": "no", "ProxyCommand": "none",
+            "ProxyJump": "none", "ClearAllForwardings": "yes", "ForwardAgent": "no", "ForwardX11": "no", "ConnectTimeout": "8", "ServerAliveInterval": "5"}
+    cmd = ["ssh", "-F", "/dev/null", "-T", "-e", "none", "-p", str(port), "-l", user]
+    if node.get("identity_file"):
+        cmd += ["-i", os.path.expanduser(str(node["identity_file"]))]
+    for k, v in opts.items():
+        cmd += ["-o", f"{k}={v}"]
+    return [*cmd, "--", lan_address(host), f"{shlex.quote(python)} -m ocompute.worker"]
+
+
+class LanBackend(RemoteBackend):
+    """A LAN node's worker. Its address is checked again at each connection."""
+
+    def __init__(self, name: str, node: dict, registry: pathlib.Path = REGISTRY, python: str = "python3"):
+        super().__init__(f"lan-{name}", [])
+        self.node, self.registry, self.python = node, registry, python
+
+    def probe(self) -> Telemetry:
+        try:
+            if not self.pipe.proc or self.pipe.proc.poll() is not None:
+                self.pipe.command = ssh_command(self.node, self.registry, self.python)
+        except (BackendError, KeyError, ValueError) as e:
+            return Telemetry(False, str(e))
+        return super().probe()
+
+
+def lan_nodes(registry: pathlib.Path | str = REGISTRY, python: str = "python3") -> list[LanBackend]:
+    """A backend per node in Command Center's registry, this machine excepted."""
+    registry = pathlib.Path(registry)
+    try:
+        nodes = json.loads(registry.read_text())["nodes"]
+    except (OSError, ValueError, KeyError) as e:
+        raise BackendError(f"no Command Center registry at {registry}: {type(e).__name__}") from None
+    return [LanBackend(n, v, registry, python) for n, v in sorted(nodes.items()) if not v.get("local")]
+
+
+# ---------------------------------------------------------------- rented machines
+
+
+class CloudBackend(RemoteBackend):
+    """A rented machine reached by a command you supply, e.g. SSH to a GPU host.
+
+    It costs `rate` units an hour from the moment the worker starts. A run needs
+    `via name(budget=...)`; the session has its own cap. Reaching either cap,
+    or `idle_s` without work, closes the worker and runs `teardown`.
+    """
+
+    off_lan = True
+    auto = False
+    latency_s = 0.2
+
+    def __init__(self, name: str, command: list[str], *, rate: float, session_budget: float, idle_s: float = 300.0, teardown: list[str] | None = None,
+                 target: str | None = None):
+        if rate <= 0 or session_budget <= 0:
+            raise ValueError("a cloud target needs a positive rate and session budget")
+        super().__init__(name, command, target=target)
+        self.rate, self.session_budget, self.idle_s, self.teardown = rate, session_budget, idle_s, teardown
+        self._spent, self._since, self._timer = 0.0, None, None
+
+    @property
+    def spent(self) -> float:
+        with self.lock:
+            return self._spent + (0 if self._since is None else (time.monotonic() - self._since) * self.rate / 3600)
+
+    def _lease(self):
+        if self._timer:
+            self._timer.cancel()
+            self._timer = None
+        if self._since is None:
+            self._since = time.monotonic()
+
+    def _rest(self):
+        if self._since is not None:
+            left = (self.session_budget - self.spent) * 3600 / self.rate
+            self._timer = threading.Timer(max(0.0, min(self.idle_s, left)), self._idle)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _idle(self):
+        with self.lock:
+            if self._timer is threading.current_thread():
+                self.close()
+
+    def probe(self) -> Telemetry:
+        # Never dials: a probe must not start the meter.
+        left = self.session_budget - self.spent
+        return Telemetry(left > 0, "" if left > 0 else f"the session budget of {self.session_budget:g} units is spent", self.name)
+
+    def execute(self, art, inputs):
+        raise BackendError(f"{self.name} runs only under a budget")
+
+    def execute_with(self, art, inputs, policy) -> RawResult:
+        if policy is None or policy.budget is None or self.name not in policy.targets:
+            raise BackendError(f"{self.name} runs only when `via` names it with a budget")
+        with self.lock:
+            cap = min(float(policy.budget), self.session_budget - self.spent)
+            if cap <= 0:
+                raise BackendError(f"{self.name}: no budget left")
+            before = self.spent
+            self._lease()
+            try:
+                r = self._ask(art, inputs, cap * 3600 / self.rate)
+            except BackendError as e:
+                self.close()
+                raise BackendError(f"{e} (budget {cap:.4g} units, spent {self.spent - before:.4g}; closed)") from None
+            r.counters["units"] = round(self.spent - before, 9)
+            r.counters["session_units"] = round(self.spent, 9)
+            self._rest()
+            return r
+
+    def close(self):
+        with self.lock:
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+            was = self._since is not None
+            if was:
+                self._spent, self._since = self.spent, None
+            super().close()
+            if was and self.teardown:
+                subprocess.run(self.teardown, capture_output=True, timeout=120)

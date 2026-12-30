@@ -1,0 +1,257 @@
+// One peer of a browser ring. The page's server introduces peers and hands
+// work to the first of them; tensors between peers go over WebRTC only.
+'use strict';
+const args = new URLSearchParams(location.hash.slice(1));
+const TOKEN = args.get('room') || '';
+const QUOTA = { bytes: Number(args.get('maxbytes')) || 2 ** 30, invocations: Number(args.get('maxsteps')) || 1e10, ms: Number(args.get('maxms')) || 60000 };
+const SILENT_MS = 6000, CHUNK = 65536, ARRAYS = { uint8: Uint8Array, uint32: Uint32Array, int32: Int32Array, float32: Float32Array, float64: Float64Array };
+const peers = new Map(); // id -> { pc, data, ctl, last, parts, want, got, queue }
+const kept = new Map(); // `${job}:${stage}` -> frame: this peer's checkpoints
+let me = 0, info = {}, cadence = 1, task = null, status = null;
+
+const $ = (id) => document.getElementById(id);
+const log = (s) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${s}\n${$('log').textContent}`.slice(0, 4000); };
+const post = (path, body, raw) => fetch(path, { method: 'POST', headers: { 'X-Ring-Token': TOKEN, 'X-Ring-Peer': String(me) }, body: raw || JSON.stringify(body) });
+
+// ---- frames: the same format as ocompute/wire.py
+
+function pack(head, arrays) {
+  const h = new TextEncoder().encode(JSON.stringify({ ...head, arrays: arrays.map((a) => ({ dtype: a.type, shape: a.shape })) }));
+  const out = new Uint8Array(4 + h.length + arrays.reduce((n, a) => n + a.data.byteLength, 0));
+  new DataView(out.buffer).setUint32(0, h.length, true);
+  out.set(h, 4);
+  let at = 4 + h.length;
+  for (const a of arrays) { out.set(new Uint8Array(a.data.buffer, a.data.byteOffset, a.data.byteLength), at); at += a.data.byteLength; }
+  return out;
+}
+
+function unpack(buf) {
+  const n = new DataView(buf).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)));
+  let at = 4 + n;
+  const arrays = head.arrays.map((a) => {
+    const T = ARRAYS[a.dtype], len = a.shape.reduce((x, y) => x * y, 1) * T.BYTES_PER_ELEMENT;
+    if (at + len > buf.byteLength) throw new Error('truncated frame');
+    const data = new T(buf.slice(at, at + len));
+    at += len;
+    return { type: a.dtype, shape: a.shape, data };
+  });
+  return [head, arrays];
+}
+
+// ---- compute, off the main thread so heartbeats go on
+
+let worker = null, calls = new Map(), next = 1;
+function startWorker() {
+  worker = new Worker('worker.js');
+  worker.onmessage = ({ data: m }) => { calls.get(m.id)?.(m); calls.delete(m.id); };
+  worker.onerror = (e) => { for (const f of calls.values()) f({ error: `worker: ${e.message}` }); calls.clear(); };
+  return ask({ init: true, gpu: args.get('gpu') !== 'off' });
+}
+function ask(m, ms = 0) {
+  return new Promise((done) => {
+    const id = next++;
+    const t = ms && setTimeout(async () => {
+      worker.terminate();
+      calls.clear();
+      await startWorker();
+      done({ error: `quota: the stage ran longer than this peer's ${ms} ms` });
+    }, ms);
+    calls.set(id, (r) => { clearTimeout(t); done(r); });
+    worker.postMessage({ ...m, id });
+  });
+}
+
+// ---- links
+
+function link(id, offer) {
+  const pc = new RTCPeerConnection({ iceServers: [] }); // no STUN: addresses stay on this network
+  const p = { pc, data: null, ctl: null, last: performance.now(), parts: [], want: 0, got: 0, queue: Promise.resolve() };
+  peers.set(id, p);
+  const attach = (ch) => {
+    ch.binaryType = 'arraybuffer';
+    if (ch.label === 'ctl') {
+      p.ctl = ch;
+      ch.onmessage = (e) => { p.last = performance.now(); control(id, JSON.parse(e.data)); };
+    } else {
+      p.data = ch;
+      ch.bufferedAmountLowThreshold = 1 << 20;
+      ch.onmessage = (e) => { p.last = performance.now(); receive(p, e.data); };
+    }
+    ch.onclose = () => drop(id, 'left');
+  };
+  pc.ondatachannel = (e) => attach(e.channel);
+  pc.onconnectionstatechange = () => { if (['failed', 'closed'].includes(pc.connectionState)) drop(id, 'lost'); };
+  if (offer) { attach(pc.createDataChannel('data')); attach(pc.createDataChannel('ctl')); }
+  return p;
+}
+const gathered = (pc) => new Promise((done) => {
+  if (pc.iceGatheringState === 'complete') return done();
+  pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') done(); };
+  setTimeout(done, 3000);
+});
+async function offerTo(id) {
+  const { pc } = link(id, true);
+  await pc.setLocalDescription(await pc.createOffer());
+  await gathered(pc);
+  await post('signal', { to: id, type: 'offer', sdp: pc.localDescription.sdp });
+}
+async function signalled(m) {
+  if (m.type === 'offer') {
+    const { pc } = link(m.from, false);
+    await pc.setRemoteDescription({ type: 'offer', sdp: m.sdp });
+    await pc.setLocalDescription(await pc.createAnswer());
+    await gathered(pc);
+    await post('signal', { to: m.from, type: 'answer', sdp: pc.localDescription.sdp });
+  } else await peers.get(m.from)?.pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
+}
+const up = (id) => id === me || (peers.has(id) && peers.get(id).data?.readyState === 'open' && peers.get(id).ctl?.readyState === 'open');
+function drop(id, why) {
+  const p = peers.get(id);
+  if (!p) return;
+  peers.delete(id);
+  p.pc.close();
+  log(`peer ${id} ${why}`);
+  lost(id);
+}
+const tell = (id, m) => (id === me ? control(me, m) : up(id) && peers.get(id).ctl.send(JSON.stringify(m)));
+
+function receive(p, d) {
+  if (typeof d === 'string') { p.want = Number(d); p.got = 0; p.parts = []; return; }
+  if (p.want > QUOTA.bytes) return;
+  p.parts.push(d);
+  p.got += d.byteLength;
+  if (p.got < p.want) return;
+  const all = new Uint8Array(p.got);
+  let at = 0;
+  for (const part of p.parts) { all.set(new Uint8Array(part), at); at += part.byteLength; }
+  p.parts = [];
+  arrived(all.buffer);
+}
+function send(id, bytes) {
+  if (id === me) return arrived(bytes.buffer);
+  const p = peers.get(id);
+  if (!p) return;
+  p.queue = p.queue.then(async () => {
+    p.data.send(String(bytes.length));
+    for (let at = 0; at < bytes.length; at += CHUNK) {
+      if (p.data.bufferedAmount > 8 << 20) await new Promise((r) => { p.data.onbufferedamountlow = r; });
+      p.data.send(bytes.subarray(at, at + CHUNK));
+    }
+  }).catch(() => drop(id, 'lost'));
+}
+
+// ---- the ring
+
+// The peer for a stage: the planned one, or the next one round that is up.
+function pick(plan, stage, dead) {
+  const n = plan.ring.length, from = plan.ring.indexOf(plan.place[stage]);
+  for (let k = 0; k < n; k++) { const id = plan.ring[(from + k) % n]; if (up(id) && !dead.includes(id)) return id; }
+  return me;
+}
+function forward(plan, stage, epoch, dead, arrays, record) {
+  const frame = pack({ t: 'stage', plan, stage, epoch, dead }, arrays), to = pick(plan, stage, dead);
+  kept.set(`${plan.job}:${stage}`, arrays);
+  tell(plan.ring[0], { t: 'progress', job: plan.job, epoch, stage, peer: to, holder: me, record });
+  send(to, frame);
+}
+async function arrived(buf) {
+  const [m, arrays] = unpack(buf);
+  if (m.t === 'final') return finish(m, arrays);
+  const { plan, stage, epoch, dead } = m, root = plan.ring[0], s = plan.stages[stage];
+  tell(root, { t: 'started', job: plan.job, epoch, stage, peer: me });
+  log(`job ${plan.job}: stage ${stage + 1} of ${plan.stages.length}`);
+  const r = await ask({ stage: s, arrays: arrays.map((a) => a.data), quota: QUOTA }, QUOTA.ms);
+  if (r.error) return tell(root, { t: 'failed', job: plan.job, epoch, stage, peer: me, error: r.error });
+  const out = r.out.map((data, i) => ({ type: s.gives[i].dtype, shape: s.gives[i].shape, data }));
+  const record = { stage, peer: me, kind: r.kind, note: r.note, ms: r.ms, device: r.kind === 'webgpu' ? info.adapter : 'javascript', in_bytes: arrays.reduce((n, a) => n + a.data.byteLength, 0) };
+  if (stage + 1 < plan.stages.length) return forward(plan, stage + 1, epoch, dead, out, record);
+  send(root, pack({ t: 'final', job: plan.job, record }, out));
+}
+function control(from, m) {
+  if (m.t === 'resend') {
+    const a = kept.get(`${m.plan.job}:${m.stage}`);
+    if (a) forward(m.plan, m.stage, m.epoch, m.dead, a, null);
+  } else if (m.t === 'done') {
+    for (const k of kept.keys()) if (k.startsWith(`${m.job}:`)) kept.delete(k);
+  } else if (task && m.job === task.plan.job && m.epoch === task.epoch) {
+    if (m.t === 'progress') {
+      if (m.record) task.records.push(m.record);
+      task.holders[m.stage] = m.holder;
+      task.now = { stage: m.stage, peer: m.peer, started: false };
+      status = { job: m.job, stage: m.stage, peer: m.peer };
+    } else if (m.t === 'started' && m.stage === task.now.stage) task.now.started = true;
+    else if (m.t === 'failed') settle({ error: `stage ${m.stage} on peer ${m.peer}: ${m.error}` }, []);
+    // The peer may have gone between planning this hop and reporting it.
+    if (task && !up(task.now.peer)) lost(task.now.peer);
+  }
+}
+// Only the first peer supervises. It splices a lost peer out and restarts from
+// the newest boundary buffer that a surviving peer still holds.
+function lost(id) {
+  if (!task) return;
+  const { now, holders, plan, dead } = task;
+  if (!dead.includes(id)) dead.push(id);
+  if (now.peer !== id && (now.started || holders[now.stage] !== id)) return;
+  let s = now.stage;
+  while (s > 0 && !up(holders[s])) s--;
+  task.epoch++;
+  task.healed++;
+  task.records = task.records.filter((r) => r.stage < s);
+  log(`peer ${id} dropped out; resuming at stage ${s + 1}`);
+  if (s === 0) holders[0] = me;
+  task.now = { stage: s, peer: pick(plan, s, dead), started: false };
+  tell(holders[s], { t: 'resend', plan, stage: s, epoch: task.epoch, dead });
+}
+async function begin(job) {
+  const r = await fetch(`job?id=${job}`, { headers: { 'X-Ring-Token': TOKEN, 'X-Ring-Peer': String(me) } });
+  if (!r.ok) return;
+  const [plan, arrays] = unpack(await r.arrayBuffer());
+  delete plan.arrays;
+  task = { plan, epoch: 0, healed: 0, records: [], holders: [me], dead: [], now: { stage: 0, peer: me, started: false }, t: performance.now() };
+  forward(plan, 0, 0, [], arrays, null);
+}
+function finish(m, arrays) {
+  if (!task || m.job !== task.plan.job) return;
+  task.records.push(m.record);
+  settle({ records: task.records, healed: task.healed, ms: performance.now() - task.t }, arrays);
+}
+function settle(head, arrays) {
+  const job = task.plan.job;
+  task = status = null;
+  for (const id of [me, ...peers.keys()]) tell(id, { t: 'done', job });
+  post(`result?id=${job}`, null, pack(head, arrays));
+}
+
+// ---- life
+
+async function main() {
+  info = (await startWorker()).info;
+  const r = await post('join', { info });
+  if (!r.ok) { $('state').textContent = `The ring refused this tab (${r.status}). Open the address ocompute printed.`; return; }
+  const j = await r.json();
+  me = j.id;
+  $('state').textContent = `Peer ${me}: ${info.gpu ? info.adapter : 'no WebGPU here, computing in JavaScript'}`;
+  let last = performance.now();
+  setInterval(() => {
+    const t = performance.now();
+    cadence = 0.7 * cadence + 0.3 * Math.min(1, 1000 / (t - last));
+    last = t;
+    for (const [id, p] of [...peers]) {
+      if (p.ctl && t - p.last > SILENT_MS) drop(id, 'went silent');
+      else if (up(id)) p.ctl.send('{"t":"ping"}');
+    }
+  }, 1000);
+  for (const id of j.peers) offerTo(id).catch((e) => log(String(e)));
+  for (let misses = 0; misses < 5;) {
+    try {
+      const a = await post('poll', { cadence, links: [...peers.keys()].filter(up), status });
+      if (!a.ok) break;
+      const m = await a.json();
+      misses = 0;
+      for (const s of m.signals) signalled(s).catch((e) => log(String(e)));
+      if (m.job) begin(m.job).catch((e) => log(String(e)));
+    } catch (e) { misses++; await new Promise((f) => setTimeout(f, 500)); }
+  }
+  $('state').textContent = 'The ring has closed.';
+}
+main();
