@@ -5,11 +5,15 @@
 #include <cstring>
 #include <vector>
 #ifdef __APPLE__
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 template <class F> void par(long n, F f) {
   dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &f, [](void *c, size_t i) { (*(F *)c)((long)i); });
 }
 #else
+static void vvlogf(float *y, const float *x, const int *n) { for (int i = 0; i < *n; i++) y[i] = std::log(x[i]); }
+static void vvexpf(float *y, const float *x, const int *n) { for (int i = 0; i < *n; i++) y[i] = std::exp(x[i]); }
 template <class F> void par(long n, F f) {
 #pragma omp parallel for schedule(dynamic, 1)
   for (long i = 0; i < n; i++) f(i);
@@ -18,6 +22,9 @@ template <class F> void par(long n, F f) {
 typedef const float *__restrict cf;
 typedef float *__restrict mf;
 extern "C" {
+#ifdef __APPLE__
+void matmul(cf a, cf b, mf c, long n) { cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, n, n, n, 1, a, n, b, n, 0, c, n); }
+#else
 void matmul(cf a, cf b, mf c, long n) {
   const long B = 16, K = 128;
   par((n + B - 1) / B, [=](long t) {
@@ -34,10 +41,11 @@ void matmul(cf a, cf b, mf c, long n) {
       }
   });
 }
+#endif
 void minplus(cf a, cf b, mf c, long n) {
   par(n, [=](long i) {
     mf r = c + i * n;
-    for (long j = 0; j < n; j++) r[j] = INFINITY;
+    for (long j = 0; j < n; j++) r[j] = 3.4e38f;
     for (long k = 0; k < n; k++) {
       float x = a[i * n + k];
       cf p = b + k * n;
@@ -174,17 +182,27 @@ void nbody(cf p, cf m, mf out, long n) {  // p is 3 x n
     out[i] = ax; out[n + i] = ay; out[2 * n + i] = az;
   });
 }
-static inline float cdf(float x) {
-  float a = std::fabs(x), k = 1 / (1 + 0.2316419f * a);
-  float w = 0.39894228f * std::exp(-0.5f * a * a) * k * (0.31938153f + k * (-0.356563782f + k * (1.781477937f + k * (-1.821255978f + k * 1.330274429f))));
+static inline float cdf_tail(float x, float e) {  // e = exp(-x*x/2)
+  float k = 1 / (1 + 0.2316419f * std::fabs(x));
+  float w = 0.39894228f * e * k * (0.31938153f + k * (-0.356563782f + k * (1.781477937f + k * (-1.821255978f + k * 1.330274429f))));
   return x < 0 ? w : 1 - w;
 }
 void blackscholes(cf S, cf K, cf T, mf out, long n) {
-  const long B = 1 << 14;
+  const long B = 1 << 14, C = 1024;
   par((n + B - 1) / B, [=](long t) {
-    for (long i = t * B; i < std::min(n, t * B + B); i++) {
-      float q = std::sqrt(T[i]), d1 = (std::log(S[i] / K[i]) + 0.065f * T[i]) / (0.3f * q), d2 = d1 - 0.3f * q;
-      out[i] = S[i] * cdf(d1) - K[i] * std::exp(-0.02f * T[i]) * cdf(d2);
+    float l[C], d1[C], d2[C], e1[C], e2[C], e3[C];
+    for (long i0 = t * B, end = std::min(n, i0 + B); i0 < end; i0 += C) {
+      const int m = (int)std::min(C, end - i0);
+      cf s = S + i0, k = K + i0, y = T + i0;
+      for (int i = 0; i < m; i++) l[i] = s[i] / k[i];
+      vvlogf(l, l, &m);
+      for (int i = 0; i < m; i++) {
+        float q = std::sqrt(y[i]);
+        d1[i] = (l[i] + 0.065f * y[i]) / (0.3f * q); d2[i] = d1[i] - 0.3f * q;
+        e1[i] = -0.5f * d1[i] * d1[i]; e2[i] = -0.5f * d2[i] * d2[i]; e3[i] = -0.02f * y[i];
+      }
+      vvexpf(e1, e1, &m); vvexpf(e2, e2, &m); vvexpf(e3, e3, &m);
+      for (int i = 0; i < m; i++) out[i0 + i] = s[i] * cdf_tail(d1[i], e1[i]) - k[i] * e3[i] * cdf_tail(d2[i], e2[i]);
     }
   });
 }

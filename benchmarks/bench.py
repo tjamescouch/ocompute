@@ -32,6 +32,18 @@ EXACT = {"gf", "life", "rule110"}  # mandel is judged by the share of pixels tha
 
 
 def data(name):
+    return tuple(aligned(x) for x in _data(name))
+
+
+def aligned(x):  # XLA borrows a NumPy array only if it is 64-byte aligned; otherwise it copies it
+    raw = np.empty(x.nbytes + 64, np.uint8)
+    o = -raw.ctypes.data % 64
+    y = raw[o:o + x.nbytes].view(x.dtype).reshape(x.shape)
+    y[...] = x
+    return y
+
+
+def _data(name):
     r = np.random.default_rng(1)
     f = lambda lo, hi, s: r.uniform(lo, hi, s).astype(np.float32)
     if name == "matmul":
@@ -81,6 +93,25 @@ def life_step(roll, u):  # u is uint8
     return (n == 3) | ((n == 4) & (u == 1))
 
 
+def life_words(roll, s):  # s: int64 bit-planes, 64 cells a word, as in kernels.cpp
+    add = lambda a, b, c: (a ^ b ^ c, (a & b) | (c & (a ^ b)))
+    L = lambda x: (x << 1) | ((roll(x, 1, 1) >> 63) & 1)
+    R = lambda x: ((x >> 1) & ((1 << 63) - 1)) | (roll(x, -1, 1) << 63)
+    u, d, l, r = roll(s, 1, 0), roll(s, -1, 0), L(s), R(s)
+    (s0, c0), (s2, c2) = add(L(u), u, R(u)), add(L(d), d, R(d))
+    s1, c1 = l ^ r, l & r
+    one, c3 = add(s0, s1, s2)
+    p, q, e, f = c0 ^ c1, c0 & c1, c2 ^ c3, c2 & c3
+    return (p ^ e) & ~(q | f | (p & e)) & (one | s)
+
+
+def packed(f):  # bool cells in and out, int64 words inside
+    def g(u):
+        w = np.ascontiguousarray(f(np.packbits(u, axis=-1, bitorder="little").view(np.int64)))
+        return np.unpackbits(w.view(np.uint8), axis=-1, bitorder="little").astype(bool)
+    return g
+
+
 def rule_step(roll, s):
     l, r = roll(s, 1, 1), roll(s, -1, 1)
     return (s | r) & ~(l & s & r)
@@ -98,10 +129,28 @@ def mandel_step(where, x, y, c, cr, ci):
     return where(live, xx - yy + cr, x), where(live, 2.0 * x * y + ci, y), c + live
 
 
+def mandel_steps(k, where, x, y, c, cr, ci):  # k steps in one kernel, so x, y, c stay in registers between them
+    for _ in range(k):
+        x, y, c = mandel_step(where, x, y, c, cr, ci)
+    return x, y, c
+
+
 def nbody(m, p, w):
     d = p[:, None, :] - p[:, :, None]
     r2 = (d * d).sum(0) + 1e-3
     return (d * (w / (r2 * m.sqrt(r2)))).sum(2)
+
+
+def gf_f32(x, f32, i32, cat, axis):  # four balanced 8-bit digits: 512 * 128 * 128 = 2^23, exact in f32
+    x, out = i32(x), []
+    for _ in range(3):
+        out.append(f32(((x & 255) ^ 128) - 128))
+        x = (x >> 8) + ((x & 255) >> 7)  # not (x - digit) >> 8, which overflows near 2^31
+    return cat([*out, f32(x)], axis)
+
+
+def gf_blocks(C):  # the 16 digit products of one 2048x2048 product, and their weights
+    return gf_join([C[512 * i:512 * i + 512, 512 * j:512 * j + 512] for i in range(4) for j in range(4)], [pow(2, 8 * (i + j), P) for i in range(4) for j in range(4)])
 
 
 def gf_join(parts, w):  # parts: wide-integer matrices, weights already reduced mod P
@@ -126,7 +175,7 @@ def impl_numpy():
         return s
     def life(u):
         for _ in range(64):
-            u = life_step(roll, u.astype(np.uint8))
+            u = life_words(roll, u)
         return u
     def rule(s):
         for _ in range(6):
@@ -144,7 +193,7 @@ def impl_numpy():
             r2 = (d * d).sum(0) + np.float32(1e-3)
             out[:, i:i + 256] = (d * (w / (r2 * np.sqrt(r2)))).sum(2)
         return out
-    return dict(matmul=lambda a, b: a @ b, gf=gf, minplus=minplus, sumsq=lambda a: np.dot(a, a), life=life, rule110=rule,
+    return dict(matmul=lambda a, b: a @ b, gf=gf, minplus=minplus, sumsq=lambda a: np.dot(a, a), life=packed(life), rule110=rule,
                 grayscott=lambda u, v: loop(lambda a, b: gs_step(roll, a, b), u, v, n=32)[0], mandel=mandel, nbody=nb,
                 blackscholes=lambda *a: blackscholes(np, *a))
 
@@ -153,7 +202,7 @@ def impl_cpp():
     d = tempfile.mkdtemp()
     so = os.path.join(d, "k.so")
     cxx = "clang++" if MAC else "g++"
-    cmd = [cxx, "-std=c++17", "-O3", "-mcpu=native" if MAC else "-march=native", "-ffast-math", "-fPIC", "-shared", *([] if MAC else ["-fopenmp"]), os.path.join(HERE, "kernels.cpp"), "-o", so]
+    cmd = [cxx, "-std=c++17", "-O3", "-mcpu=native" if MAC else "-march=native", "-ffast-math", "-fPIC", "-shared", *(["-framework", "Accelerate"] if MAC else ["-fopenmp"]), os.path.join(HERE, "kernels.cpp"), "-o", so]
     subprocess.run(cmd, check=True)
     L = ctypes.CDLL(so)
     L.sumsq.restype = ctypes.c_float
@@ -184,9 +233,9 @@ def impl_jax():
         return gf_join([(((a >> s) & 2047).astype(jnp.float64) @ b).astype(jnp.int64) for s in (0, 11, 22)], [1, 1 << 11, 1 << 22]).astype(jnp.uint32)
     def mandel(cr, ci):
         z = jnp.zeros_like(cr)
-        return rep(100, lambda x, y, c: mandel_step(jnp.where, x, y, c, cr, ci), (z, z, jnp.zeros(cr.shape, jnp.int32)))[2]
+        return rep(10, lambda x, y, c: mandel_steps(10, jnp.where, x, y, c, cr, ci), (z, z, jnp.zeros(cr.shape, jnp.int32)))[2]
     return dict(matmul=J(lambda a, b: a @ b), gf=J(gf), minplus=J(lambda a, b: jax.vmap(lambda r: (r[:, None] + b).min(0))(a)),
-                sumsq=J(lambda a: jnp.dot(a, a)), life=J(lambda u: rep(64, lambda u: (life_step(jnp.roll, u.astype(jnp.uint8)),), (u,))[0]),
+                sumsq=J(lambda a: jnp.dot(a, a)), life=packed(J(lambda u: rep(64, lambda u: (life_words(jnp.roll, u),), (u,))[0])),
                 rule110=J(lambda u: rep(6, lambda u: (rule_step(jnp.roll, u),), (u,))[0]),
                 grayscott=J(lambda u, v: rep(32, lambda a, b: gs_step(jnp.roll, a, b), (u, v))[0]), mandel=J(mandel),
                 nbody=J(lambda p, w: nbody(jnp, p, w)), blackscholes=J(lambda *a: blackscholes(jnp, *a)))
@@ -201,20 +250,18 @@ def impl_torch(dev="cpu", compiled=False):
     roll = lambda x, s, a: torch.roll(x, s, a)
     def T(f):
         def g(*a):
-            r = f(*[torch.from_numpy(x).to(dev) for x in a])
+            r = f(*[torch.from_numpy(x.view(np.int32) if dev != "cpu" and x.dtype == np.uint32 else x).to(dev) for x in a])
             return r.cpu().numpy()
         return g
     def gf(a, b):
-        a, b = a.to(torch.int64), b.to(torch.int64)
         if dev == "cpu":
-            b = b.to(torch.float64)
+            a, b = a.to(torch.int64), b.to(torch.float64)
             return gf_join([(((a >> s) & 2047).to(torch.float64) @ b).to(torch.int64) for s in (0, 11, 22)], [1, 1 << 11, 1 << 22]).to(torch.uint32)
-        A = [((a >> 7 * i) & 127).float() for i in range(5)]
-        B = [((b >> 7 * i) & 127).float() for i in range(5)]
-        return gf_join([(A[i] @ B[j]).to(torch.int64) for i in range(5) for j in range(5)], [pow(2, 7 * (i + j), P) for i in range(5) for j in range(5)]).to(torch.int32)
+        A, B = [gf_f32(x, lambda z: z.float(), lambda z: z, torch.cat, k) for k, x in enumerate((a, b))]
+        return gf_blocks((A @ B).to(torch.int64)).to(torch.int32)
     mp = C(lambda r, b: (r[:, :, None] + b[None]).amin(1))
-    ls, rs, gs = C(lambda u: life_step(roll, u.to(torch.uint8))), C(lambda u: rule_step(roll, u)), C(lambda u, v: gs_step(roll, u, v))
-    ms = C(lambda x, y, c, cr, ci: mandel_step(torch.where, x, y, c, cr, ci))
+    ls, rs, gs = C(lambda u: life_words(roll, u)), C(lambda u: rule_step(roll, u)), C(lambda u, v: gs_step(roll, u, v))
+    ms = C(lambda x, y, c, cr, ci: mandel_steps(4, torch.where, x, y, c, cr, ci))
     def life(u):
         for _ in range(64): u = ls(u)
         return u
@@ -226,7 +273,7 @@ def impl_torch(dev="cpu", compiled=False):
         return u
     def mandel(cr, ci):
         x, y, c = torch.zeros_like(cr), torch.zeros_like(cr), torch.zeros(cr.shape, dtype=torch.int32, device=dev)
-        for _ in range(100): x, y, c = ms(x, y, c, cr, ci)
+        for _ in range(25): x, y, c = ms(x, y, c, cr, ci)
         return c
     def nb(p, w):
         def part(q):
@@ -237,7 +284,9 @@ def impl_torch(dev="cpu", compiled=False):
     fns = dict(matmul=C(lambda a, b: a @ b), gf=gf, minplus=lambda a, b: torch.cat([mp(r, b) for r in a.split(8 if dev == "cpu" else 64)]),
                sumsq=C(lambda a: torch.dot(a, a)), life=life, rule110=rule, grayscott=gray, mandel=mandel, nbody=C(nb),
                blackscholes=C(lambda *a: blackscholes(torch, *a)))
-    return {k: T(f) for k, f in fns.items()}
+    out = {k: T(f) for k, f in fns.items()}
+    out["life"] = packed(out["life"])
+    return out
 
 
 def impl_mlx():
@@ -248,9 +297,8 @@ def impl_mlx():
         g = mx.compile(f)
         return lambda *a: np.array(g(*[mx.array(x) for x in a]))
     def gf(a, b):
-        A = [((a >> 7 * i) & 127).astype(mx.float32) for i in range(5)]
-        B = [((b >> 7 * i) & 127).astype(mx.float32) for i in range(5)]
-        return gf_join([(A[i] @ B[j]).astype(mx.int64) for i in range(5) for j in range(5)], [pow(2, 7 * (i + j), P) for i in range(5) for j in range(5)]).astype(mx.uint32)
+        A, B = [gf_f32(x, lambda z: z.astype(mx.float32), lambda z: z.astype(mx.int32), mx.concatenate, k) for k, x in enumerate((a, b))]
+        return gf_blocks((A @ B).astype(mx.int64)).astype(mx.uint32)
     def rep(step, s, n):
         for _ in range(n): s = step(*s)
         return s
@@ -258,7 +306,7 @@ def impl_mlx():
         z = mx.zeros_like(cr)
         return rep(lambda x, y, c: mandel_step(mx.where, x, y, c, cr, ci), (z, z, mx.zeros(cr.shape, mx.int32)), 100)[2]
     return dict(matmul=T(lambda a, b: a @ b), gf=T(gf), minplus=T(lambda a, b: mx.concatenate([(r[:, :, None] + b[None]).min(1) for r in mx.split(a, 8)])),
-                sumsq=T(lambda a: (a * a).sum()), life=T(lambda u: rep(lambda u: (life_step(roll, u.astype(mx.uint8)),), (u,), 64)[0]),
+                sumsq=T(lambda a: (a * a).reshape(-1, 1024).sum(1).sum()), life=packed(T(lambda u: rep(lambda u: (life_words(roll, u),), (u,), 64)[0])),
                 rule110=T(lambda u: rep(lambda u: (rule_step(roll, u),), (u,), 6)[0]),
                 grayscott=T(lambda u, v: rep(lambda a, b: gs_step(roll, a, b), (u, v), 32)[0]), mandel=T(mandel),
                 nbody=T(lambda p, w: nbody(mx, p, w)), blackscholes=T(lambda *a: blackscholes(mx, *a)))
@@ -267,46 +315,56 @@ def impl_mlx():
 def impl_oc(via):
     import ocompute as oc
     from ocompute.runtime import Runtime, default_backends
-    rt = Runtime(default_backends())
+    rt = Runtime(default_backends(), hot_after=10**9 if via == "fpga" else 8)  # else call 8 starts a switch to the FPGA's Tier 2
+    peers = 1 if via.endswith("-1") else 3
     keep = []
     if via.startswith("browser-ring"):
         ring = rt.router.backends["browser-ring"]
         url = ring.serve()
         chrome = os.environ.get("CHROME") or next(p for p in ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/opt/pw-browsers/chromium", shutil.which("chromium")) if p and os.path.exists(p))
-        for i in range(3):
+        for i in range(peers):
             d = tempfile.mkdtemp(prefix="ocbench-")
             keep.append(subprocess.Popen([chrome, "--headless=new", f"--user-data-dir={d}", "--no-first-run", "--no-default-browser-check", "--enable-unsafe-webgpu", *([] if MAC else ["--no-sandbox"]),
-                                          "--disable-features=WebRtcHideLocalIpsWithMdns", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
+                                          "--disable-features=WebRtcHideLocalIpsWithMdns", url + ("&gpu=off" if "-js" in via else "")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             ring.wait_for(i + 1, 40)
-        impl_oc.info = {"webgpu": [bool(p.info.get("gpu")) for p in ring.peers.values()]}
+        impl_oc.info = {"webgpu": [bool(p.info.get("gpu")) for p in ring.peers.values()], "adapter": [p.info.get("adapter") for p in ring.peers.values()]}
     if via == "remote":
         from ocompute.backends.remote import RemoteBackend
         rt.register(RemoteBackend("remote", [sys.executable, "-m", "ocompute.worker"]))
     impl_oc.keep = keep
-    policy = {"browser-ring": "browser-ring(peers=3, strict=true)", "shard-cpu": f"shard(cpu, k={min(4, os.cpu_count())}, strict=true)",
+    policy = {**{v: f"browser-ring(peers={peers}, strict=true)" for v in ("browser-ring", "browser-ring-1", "browser-ring-js-1")}, "shard-cpu": f"shard(cpu, k={min(4, os.cpu_count())}, strict=true)",
               "shard-metal-cpu": "shard(metal, cpu, strict=true)"}.get(via, f"({via}, strict=true)")
     F, f4 = oc.gf(P), np.float32
     M = type("M", (), dict(abs=lambda x: oc.unary("abs", x), exp=lambda x: oc.unary("exp", x), log=lambda x: oc.unary("log", x), sqrt=lambda x: oc.unary("sqrt", x), where=oc.where))
     def life(u):
         def turn(t, s):
-            n = sum(oc.cast(oc.roll(oc.roll(s, i, 0), j, 1), oc.i32) for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j)
-            return (n == 3) | ((n == 2) & s)
+            add = lambda a, b, c: (a ^ b ^ c, (a & b) | (c & (a ^ b)))
+            L, R = lambda x: oc.roll(x, 1, 1), lambda x: oc.roll(x, -1, 1)
+            u, d, l, r = oc.roll(s, 1, 0), oc.roll(s, -1, 0), L(s), R(s)
+            (s0, c0), (s2, c2) = add(L(u), u, R(u)), add(L(d), d, R(d))
+            s1, c1 = l ^ r, l & r
+            one, c3 = add(s0, s1, s2)
+            p, q, e, f = c0 ^ c1, c0 & c1, c2 ^ c3, c2 & c3
+            return (p ^ e) & ~(q | f | (p & e)) & (one | s)
         return oc.iterate(turn, u, 64)
     def rule(s):
         for _ in range(6): s = rule_step(oc.roll, s)
         return s
     def mandel(cr, ci):
-        z = oc.const(np.zeros((1024, 1024), f4))
+        zero = lambda dt: oc.broadcast(oc.const(dt(0)), cr.shape)
         def step(t, x, y, c):
-            xx, yy = x * x, y * y
-            live = xx + yy <= 4.0
-            return oc.where(live, xx - yy + cr, x), oc.where(live, 2.0 * x * y + ci, y), c + oc.cast(live, oc.i32)
-        return oc.iterate(step, (z, z, oc.const(np.zeros((1024, 1024), np.int32))), 100)[2]
+            for _ in range(10):
+                xx, yy = x * x, y * y
+                live = xx + yy <= 4.0
+                x, y, c = oc.where(live, xx - yy + cr, x), oc.where(live, 2.0 * x * y + ci, y), c + oc.cast(live, oc.i32)
+            return x, y, c
+        return oc.iterate(step, (zero(f4), zero(f4), zero(np.int32)), 10)[2]
     def nb(p, w):
         n = p.shape[1]
-        d = oc.reshape(p, (3, 1, n)) - oc.reshape(p, (3, n, 1))
-        r2 = (d * d).sum(0) + 1e-3
-        return (d * (w / (r2 * oc.unary("sqrt", r2)))).sum(2)
+        d = [oc.reshape(p[i], (1, n)) - oc.reshape(p[i], (n, 1)) for i in range(3)]
+        r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + 1e-3
+        k = w / (r2 * oc.unary("sqrt", r2))
+        return oc.stack([(e * k).sum(1) for e in d], 0)
     fns = dict(matmul=lambda a, b: a @ b, gf=lambda a, b: a @ b, minplus=lambda a, b: oc.contract(a, b, "min_plus"), sumsq=lambda a: (a * a).sum(),
                life=life, rule110=rule, grayscott=lambda u, v: oc.iterate(lambda t, a, b: gs_step(oc.roll, a, b), (u, v), 32)[0], mandel=mandel, nbody=nb,
                blackscholes=lambda *a: blackscholes(M, *a))
@@ -328,7 +386,8 @@ IMPLS = {
     "torch-mps": lambda: impl_torch("mps"), "mlx-gpu": impl_mlx,
     "oc-cpu": lambda: impl_oc("cpu"), "oc-oracle": lambda: impl_oc("oracle"), "oc-metal": lambda: impl_oc("metal"), "oc-cuda": lambda: impl_oc("cuda"),
     "oc-shard-cpu": lambda: impl_oc("shard-cpu"), "oc-shard-metal-cpu": lambda: impl_oc("shard-metal-cpu"), "oc-remote-pipe": lambda: impl_oc("remote"),
-    "oc-browser-ring": lambda: impl_oc("browser-ring"), "oc-fpga-sim": lambda: impl_oc("fpga"),
+    "oc-browser-ring": lambda: impl_oc("browser-ring"), "oc-browser-1": lambda: impl_oc("browser-ring-1"), "oc-browser-js-1": lambda: impl_oc("browser-ring-js-1"),
+    "oc-fpga-sim": lambda: impl_oc("fpga"),
 }
 
 
@@ -366,15 +425,24 @@ def child(impl, problems, refs, budget):
             except Exception as e:
                 r = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
             res[p] = r
+            print("RESULT" + json.dumps({**res, "_error": "timed out"}), flush=True)
             print(f"  {impl:20s} {p:13s} " + (f"{r['median_ms']:10.3f} ms  first {r['first_ms']:9.1f}  {'ok' if r['ok'] else 'WRONG'}" if "median_ms" in r else r["error"][:140]), file=sys.stderr, flush=True)
         res["_info"] = getattr(impl_oc, "info", {})
     except Exception as e:
         res["_error"] = f"{type(e).__name__}: {str(e)[:300]}"
         print(f"  {impl:20s} unavailable: {res['_error']}", file=sys.stderr, flush=True)
-    for pr in getattr(impl_oc, "keep", []):
-        os.killpg(pr.pid, 9)
     print("RESULT" + json.dumps(res), flush=True)
     os._exit(0)
+
+
+def versions():
+    from importlib.metadata import version, PackageNotFoundError
+    v = {}
+    for p in ("numpy", "jax", "torch", "mlx"):
+        try: v[p] = version(p)
+        except PackageNotFoundError: pass
+    v["c++"] = subprocess.run(["clang++" if MAC else "g++", "--version"], capture_output=True, text=True).stdout.splitlines()[0]
+    return v
 
 
 def main():
@@ -390,15 +458,26 @@ def main():
     ref = impl_numpy()
     for p in probs:
         np.save(os.path.join(refs, p + ".npy"), ref[p](*data(p)))
-    out = {"host": {"platform": platform.platform(), "machine": platform.machine(), "cores": os.cpu_count(), "python": platform.python_version(), "load_before": os.getloadavg()}, "results": {}}
+    out = {"host": {"platform": platform.platform(), "machine": platform.machine(), "cores": os.cpu_count(), "python": platform.python_version(), "load_before": os.getloadavg(), "versions": versions()}, "results": {}}
     for i in a.only.split(",") if a.only else IMPLS:
+        r = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--child", i, "--refs", refs, "--problems", ",".join(probs), "--budget", str(a.budget)],
+                             env=env, stdout=subprocess.PIPE, text=True, start_new_session=True)
         try:
-            r = subprocess.run([sys.executable, os.path.abspath(__file__), "--child", i, "--refs", refs, "--problems", ",".join(probs), "--budget", str(a.budget)], env=env, stdout=subprocess.PIPE, text=True, timeout=a.timeout)
-            line = [x for x in r.stdout.splitlines() if x.startswith("RESULT")]
-            out["results"][i] = json.loads(line[-1][6:]) if line else {"_error": f"exit {r.returncode}"}
+            txt = r.communicate(timeout=a.timeout)[0]
         except subprocess.TimeoutExpired:
-            out["results"][i] = {"_error": "timed out"}
+            txt = None
+        finally:  # the child's whole group: browsers, workers
+            try:
+                os.killpg(r.pid, 9)
+            except ProcessLookupError:
+                pass
+        late = txt is None
+        txt = r.communicate()[0] if late else txt
+        line = [x for x in txt.splitlines() if x.startswith("RESULT")]
+        out["results"][i] = json.loads(line[-1][6:]) if line else {"_error": "timed out" if late else f"exit {r.returncode}"}
         json.dump(out, open(a.out, "w"), indent=1)
+    out["host"]["load_after"] = os.getloadavg()
+    json.dump(out, open(a.out, "w"), indent=1)
     shutil.rmtree(refs)
 
 
