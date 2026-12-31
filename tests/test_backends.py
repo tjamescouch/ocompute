@@ -1,5 +1,8 @@
 """Every kernel dialect against the numpy oracle, on random programs."""
+import ctypes
 import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import fake_cupy
 import numpy as np
@@ -92,6 +95,67 @@ def test_swar_packs_and_is_right(name):
     art = b.compile(g)
     assert "swar64" in art.label
     np.testing.assert_array_equal(b.execute(art, [x]).outputs[0], evaluate(g, [x])[0])
+
+
+def counts(a):
+    """Bits counted, shifted and compared in every way that packs."""
+    def turn(t, s):
+        n = sum(oc.cast(oc.roll(s, i, k), oc.i32) for i in (-65, -1, 0, 1, 64, 70) for k in (0, 1))
+        two = oc.roll(n, 3, 1) + n + 5
+        return ((n < 6) & (two < oc.roll(two, 1, 0))) | (n == 7) | oc.cast(n, oc.u1) & (two == 17)
+    return oc.iterate(turn, a, 3)
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_packed_counts_are_right(name):
+    b = make(name)
+    x = np.random.default_rng(5).integers(0, 2, (32, 192)).astype(np.uint8)
+    g, _ = oc.trace(counts, [(oc.u1, x.shape)])
+    assert swar.packable(g)
+    np.testing.assert_array_equal(b.execute(b.compile(g), [x]).outputs[0], evaluate(g, [x])[0])
+
+
+@needs_cc
+@pytest.mark.parametrize("d", CARRIERS, ids=str)
+def test_long_rows_match_the_oracle(d):
+    """Sizes past every block, chunk and thread threshold of the C emitter."""
+    b = CpuBackend()
+    for s in range(6):
+        g, x = random_graph(s, d, ns=(3, 17, 50), ms=(16, 21, 700, 1100))
+        agree(b.execute(b.compile(g), x).outputs, evaluate(g, x))
+    b.close()
+
+
+@needs_cc
+def test_exp_and_log_are_within_an_ulp_or_so(tmp_path):
+    D = codegen.DIALECTS["c"]
+    (tmp_path / "m.c").write_text(D.header + "".join(f"void v{f}(const float* a, float* o, long n) {{ for (long i = 0; i < n; ++i) o[i] = oc_{f}f(a[i]); }}\n" for f in ("exp", "log")))
+    subprocess.run(["clang", "-O3", "-ffp-contract=off", "-shared", "-fPIC", "-o", tmp_path / "m.so", tmp_path / "m.c", "-lm"], check=True)
+    lib = ctypes.CDLL(str(tmp_path / "m.so"))
+    x = np.arange(0, 1 << 32, 997, np.uint64).astype(np.uint32).view(np.float32)
+    x = np.concatenate([x, np.array([0.0, -0.0, np.inf, -np.inf, np.nan, 88.72284, 88.7229, -103.9, -104.1, 1e-45], np.float32)])
+    for f in ("exp", "log"):
+        got = np.empty_like(x)
+        getattr(lib, "v" + f)(x.ctypes.data_as(ctypes.c_void_p), got.ctypes.data_as(ctypes.c_void_p), ctypes.c_long(x.size))
+        with np.errstate(all="ignore"):
+            want = getattr(np, f)(x.astype(np.float64))
+            near = want.astype(np.float32)
+            fine = np.isfinite(near)
+            np.testing.assert_array_equal(got[~fine], near[~fine])
+            assert (np.abs(got - want)[fine] <= 1.01 * np.spacing(np.abs(near[fine]))).all()
+
+
+@needs_cc
+def test_callers_that_share_the_pool_do_not_deadlock():
+    b = CpuBackend()
+    f = lambda a: oc.iterate(lambda t, s: (oc.roll(s, 1, 0) + oc.roll(s, -1, 1)) ^ s, a, 40)  # noqa: E731
+    g, _ = oc.trace(f, [(oc.i32, (256, 256))])
+    art, x = b.compile(g), np.random.default_rng(6).integers(-99, 99, (256, 256)).astype(np.int32)
+    want = evaluate(g, [x])[0]
+    with ThreadPoolExecutor(12) as pool:
+        for out in pool.map(lambda _: b.execute(art, [x]).outputs[0], range(60), timeout=60):
+            np.testing.assert_array_equal(out, want)
+    b.close()
 
 
 # A check that cannot fail proves nothing: break the emitter, and expect to hear.

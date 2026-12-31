@@ -8,6 +8,7 @@ the kernel text differs. No other module emits kernel source.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -34,6 +35,10 @@ class Kernel:
     reads: list[int]
     write: int
     size: int
+    more: list[int] = field(default_factory=list)  # further outputs, C only
+    work: int = 0  # terms visited, when that is more than `size`
+    grain: int = 1  # a range handed to one thread starts and ends on a multiple of this
+    units: dict[int, int] = field(default_factory=dict)  # read -> u: element i reads only inside its own block of u
 
 
 @dataclass
@@ -64,6 +69,59 @@ class Program:
 
 # ---------------------------------------------------------------- dialects
 
+# exp and log for f32 without branches or calls, so that loops over them vectorize and an
+# element's answer does not depend on where in the array it is. Within 1 ulp or so of the
+# truth, over every f32 (tests/test_backends.py). After Cephes and fdlibm.
+#
+# `Team` lets threads that all run the same `run` share each kernel. Whoever arrives takes the
+# next chunk of the current phase; one that comes late finds the past phases done and skips
+# them. No thread is ever waited for unless it holds a chunk, so the caller alone can finish.
+_C_RUNTIME = """
+int sched_yield(void);
+typedef union { float f; int i; } oc_bits;
+static inline float oc_expf(float x) {
+  x = x > 89.0f ? 89.0f : x;
+  x = x < -104.5f ? -104.5f : x;
+  oc_bits z = {x * 1.44269504088896341f + 12582912.0f}, a, b;
+  int n = z.i - 0x4b400000, h = n >> 1;
+  float k = z.f - 12582912.0f, r = x - k * 0.693359375f - k * -2.12194440e-4f;
+  float y = ((((1.9875691500e-4f * r + 1.3981999507e-3f) * r + 8.3334519073e-3f) * r + 4.1665795894e-2f) * r + 1.6666665459e-1f) * r + 5.0000001201e-1f;
+  y = r * r * y + r + 1.0f;
+  a.i = (h + 127) << 23;
+  b.i = (n - h + 127) << 23;
+  return y * a.f * b.f;
+}
+static inline float oc_logf(float x) {
+  int tiny = x < 1.17549435e-38f;
+  oc_bits u = {tiny ? x * 33554432.0f : x};
+  int i = u.i + (0x3f800000 - 0x3f3504f3);
+  float k = (float)((i >> 23) - 127 - (tiny ? 25 : 0));
+  u.i = (i & 0x7fffff) + 0x3f3504f3;
+  float f = u.f - 1.0f, s = f / (2.0f + f), z = s * s, w = z * z, h = 0.5f * f * f;
+  float r = z * (0.66666662693f + w * 0.28498786688f) + w * (0.40000972152f + w * 0.24279078841f);
+  r = s * (h + r) + k * 9.0580006145e-06f - h + f + k * 6.9313812256e-01f;
+  r = x == 0.0f ? -INFINITY : r;
+  r = x < 0.0f ? NAN : r;
+  return x < INFINITY ? r : x;
+}
+typedef struct { _Atomic ulong now; char apart[120]; _Atomic long done; } Team;  // now: phase << 32 | next chunk
+static inline long oc_take(Team* t, ulong phase, long chunks) {
+  ulong x = atomic_load_explicit(&t->now, memory_order_acquire);
+  while (x >> 32 == phase && (long)(x & 0xffffffffu) < chunks)
+    if (atomic_compare_exchange_weak_explicit(&t->now, &x, x + 1, memory_order_acq_rel, memory_order_acquire)) return (long)(x & 0xffffffffu);
+  return -1;
+}
+static inline void oc_gave(Team* t, ulong phase, long chunks) {
+  if (atomic_fetch_add_explicit(&t->done, 1, memory_order_acq_rel) + 1 < chunks) return;
+  atomic_store_explicit(&t->done, 0, memory_order_relaxed);
+  atomic_store_explicit(&t->now, (phase + 1) << 32, memory_order_release);
+}
+static inline void oc_join(Team* t, ulong phase) {
+  for (int k = 0; atomic_load_explicit(&t->now, memory_order_acquire) >> 32 == phase; ++k)
+    if (k > 4000) sched_yield();
+}
+"""
+
 
 class CLike:
     """C, Metal and CUDA share an expression grammar."""
@@ -76,9 +134,12 @@ class CLike:
     long_suffix = "l"
     transpose_rhs = True
     header = """#include <stdint.h>
+#include <string.h>
 #include <math.h>
+#include <stdatomic.h>
 typedef unsigned int uint; typedef uint64_t ulong; typedef unsigned char uchar;
-"""
+""" + _C_RUNTIME
+    nested = True  # a kernel is a loop over rows, not one flat index
     fn = "static inline "
     mathfn = {"f32": "{}f({})", "f64": "{}({})", "f16": "(_Float16){}f((float)({}))"}
 
@@ -102,7 +163,8 @@ typedef unsigned int uint; typedef uint64_t ulong; typedef unsigned char uchar;
         return f"{t} {v} = {e};"
 
     var = let
-    index_t = "uint"
+    # Signed and as wide as a pointer, or the vectorizer must allow for an index that wraps.
+    index_t, index_suffix = "long", ""
 
     def cond(self, c, a, b):
         return f"(({c}) ? ({a}) : ({b}))"
@@ -147,21 +209,27 @@ typedef unsigned int uint; typedef uint64_t ulong; typedef unsigned char uchar;
         return f"({a} / {b})"
 
     def math(self, op: str, d: DType, x: str) -> str:
+        if self.nested and d.name == "f32" and op in ("exp", "log"):
+            return f"oc_{op}f({x})"
         return self.mathfn[d.name].format(op, x)
 
     def forloop(self, v, lo, hi):
-        return f"for (uint {v} = {lo}; {v} < {hi}; ++{v}) {{"
+        return f"for ({self.index_t} {v} = {lo}; {v} < {hi}; ++{v}) {{"
 
-    def kernel(self, name, reads: list[DType], out: DType, size, body, relaxed) -> str:
-        args = "".join(f"  const {self.storage(d)}* restrict b{i} = (const {self.storage(d)}*)B[{i}];\n" for i, d in enumerate(reads))
+    def kernel(self, name, reads: list[DType], outs: list[DType], size, body, relaxed, lanes=1) -> str:
+        # `restrict` counts on parameters only, so the work is in a function of its own.
+        args = [f"const {self.storage(d)}* restrict b{i}" for i, d in enumerate(reads)]
+        args += [f"{self.storage(d)}* restrict out{i or ''}" for i, d in enumerate(outs)]
+        pass_ = [f"B[{i}]" if lanes == 1 or i < len(reads) else f"({self.storage(outs[0])}*)B[{len(reads)}] + {(i - len(reads)) * size}" for i in range(len(args))]
         pragma = "  #pragma clang fp reassociate(on) contract(fast)\n" if relaxed else ""
-        return (f"void {name}(void** B, uint lo, uint hi) {{\n{pragma}{args}"
-                f"  {self.storage(out)}* restrict out = ({self.storage(out)}*)B[{len(reads)}];\n"
-                f"  for (uint gid = lo; gid < hi; ++gid) {{\n{body}  }}\n}}\n")
+        return (f"static void {name}_({', '.join(args)}, long lo, long hi) {{\n{pragma}{body}}}\n"
+                f"static void {name}(void** B, long lo, long hi) {{ {name}_({', '.join(pass_)}, lo, hi); }}\n")
 
 
 class MetalDialect(CLike):
     name = "metal"
+    nested = False
+    index_t, index_suffix = "uint", "u"
     max_buffers = 28
     types = {**CLike.types, "f16": "half"}
     transpose_rhs = False
@@ -184,6 +252,8 @@ class MetalDialect(CLike):
 
 class CudaDialect(CLike):
     name = "cuda"
+    nested = False
+    index_t, index_suffix = "uint", "u"
     max_buffers = 64
     transpose_rhs = False
     types = {**CLike.types, "i64": "long long"}
@@ -212,7 +282,8 @@ class WgslDialect(CLike):
     max_buffers = 8
     types = {"f32": "f32", "i32": "i32", "u32": "u32", "u1": "u32"}
     transpose_rhs = False
-    index_t = "u32"
+    nested = False
+    index_t, index_suffix = "u32", "u"
 
     def helpers(self):
         # WGSL has no 64-bit integers: below 2^16 a product fits, above it
@@ -297,6 +368,7 @@ class JsDialect(WgslDialect):
     """Scalar JavaScript: what a browser peer without WebGPU runs."""
 
     name = "js"
+    index_suffix = ""
     max_buffers = 10**6
     types = {**WgslDialect.types, "f64": "f64"}
 
@@ -366,7 +438,17 @@ class _Body:
         self.count = 0
         self.indent = "  "
         self.flat_of: dict = {}  # (index tuple, shape) -> the flat index it came from
-        self.root_idx = self.unflatten("gid", tuple(root_shape))
+        self.units: dict[int, int] = {}  # see Kernel.units
+        self.row = 0  # length of the innermost axis when the kernel is a loop over rows
+        self.near: dict[str, int] = {}  # index -> c, where the index is (col + c) mod row
+        self.turns: dict[int, str] = {}  # c -> what to add to col for that, fixed within a segment
+        self.root_shape = tuple(root_shape or ())
+        self.root_idx = self.unflatten("gid", self.root_shape)
+        if self.D.nested and (big := [k for k, n in enumerate(self.root_shape) if n > 1]):
+            self.row, self.col = self.root_shape[big[-1]], self.root_idx[big[-1]]
+            self.near[self.col] = 0
+            self.head = [x for x in self.lines if f" {self.col} = " not in x]
+            self.lines = []
 
     def emit(self, s: str):
         self.lines.append(self.indent + s)
@@ -399,12 +481,17 @@ class _Body:
         return e if isinstance(e, int) else self.bind(self.D.index_t, e, "i")
 
     def s(self, i) -> str:
-        return f"{i}{'' if self.D.name == 'js' else 'u'}" if isinstance(i, int) else i
+        return f"{i}{self.D.index_suffix}" if isinstance(i, int) else i
 
     def iadd(self, a, b):
         if isinstance(a, int) and isinstance(b, int):
             return a + b
-        return b if a == 0 else a if b == 0 else self.ix(f"{self.s(a)} + {self.s(b)}")
+        if a == 0 or b == 0:
+            return b if a == 0 else a
+        v = self.ix(f"{self.s(a)} + {self.s(b)}")
+        if a in self.near and isinstance(b, int):
+            self.near[v] = self.near[a] + b
+        return v
 
     def imul(self, a, b):
         if isinstance(a, int) and isinstance(b, int):
@@ -415,6 +502,14 @@ class _Body:
         return a // b if isinstance(a, int) else a if b == 1 else self.ix(self.D.idiv(a, self.s(b)))
 
     def imod(self, a, b: int):
+        if b == self.row and a in self.near:  # no remainder: the row is cut where this one would wrap
+            if not (c := self.near[a] % b):
+                return self.col
+            if c not in self.turns:
+                self.turns[c] = self.fresh("o")
+            v = self.ix(f"{self.col} + {self.turns[c]}")
+            self.near[v] = c
+            return v
         return a % b if isinstance(a, int) else 0 if b == 1 else self.ix(f"{a} % {self.s(b)}")
 
     def flatten(self, idx, shape):
@@ -444,6 +539,17 @@ class _Body:
             self.reads.append(b)
         return f"b{self.reads.index(b)}"
 
+    def touch(self, b: int, n: Node, idx, at):
+        """Record how far from its own place an element reads buffer `b`."""
+        u, p = n.size, 0
+        if at == "gid":
+            u = 1
+        elif n.size == math.prod(self.root_shape):
+            while p < min(n.ndim, len(self.root_shape)) and (idx[p], n.shape[p]) == (self.root_idx[p], self.root_shape[p]):
+                p += 1
+            u = math.prod(n.shape[p:])
+        self.units[b] = max(u, self.units.get(b, 1))
+
     # -- values
 
     def value(self, n: Node, idx: tuple) -> str:
@@ -458,8 +564,9 @@ class _Body:
     def _value(self, n: Node, idx) -> str:
         D, op, d = self.D, n.op, n.dtype
         if n.hash in self.lw.place:
-            b = self.buffer(self.lw.place[n.hash])
-            return self.bind(D.type(d), D.load(d, b, self.s(self.flatten(idx, n.shape))))
+            b, at = self.buffer(self.lw.place[n.hash]), self.flatten(idx, n.shape)
+            self.touch(self.lw.place[n.hash], n, idx, at)
+            return self.bind(D.type(d), D.load(d, b, self.s(at)))
         if op == "const":
             if n.size == 1 and np.isfinite(n.data).all():
                 return D.literal(d, n.data.reshape(-1)[0])
@@ -506,6 +613,16 @@ class _Body:
             j = D.cond(f"{j} < {lo}", lo, D.cond(f"{j} > {hi}", hi, j))
             j = self.bind(D.index_t, D.convert(D.index_t, j), "i")
             return self.value(a, idx[:ax] + (j,) + idx[ax + i.ndim:])
+        if op == "reduce":  # a short one, unrolled where it is used
+            a, axes = n.args[0], n.attr("axes")
+            keep, rshape, v = iter(idx), [a.shape[i] for i in axes], None
+            full = [0 if i in axes else next(keep) for i in range(a.ndim)]
+            for r in range(math.prod(rshape)):
+                for k, i in zip(axes, self.unflatten(r, rshape)):
+                    full[k] = i
+                x = self.value(a, tuple(full))
+                v = x if v is None else self.bind(D.type(d), self.scalar(n.attr("reducer"), d, d, [v, x]))
+            return v
         if op in ELEMENTWISE:
             args = [self.value(a, idx) for a in n.args]
             return self.bind(D.type(d), self.scalar(op, n.args[0].dtype, d, args, n))
@@ -612,14 +729,30 @@ class _Body:
         e = D.cond(f"{x} <= {D.literal(s, lo)}", D.literal(d, lo), e)
         return D.cond(f"{x} >= {D.literal(s, 2**n)}", D.literal(d, 2**n - 1), e)
 
-    def finish(self, d: DType, v: str) -> str:
-        self.emit(self.D.store(d, "gid", v))
-        return "".join(x + "\n" for x in self.lines)
+    def finish(self, *outs: tuple[DType, str]) -> str:
+        for k, (d, v) in enumerate(outs):
+            self.emit(self.D.store(d, "gid", v).replace("out[", f"out{k or ''}[", 1))
+        body = "".join(x + "\n" for x in self.lines)
+        if not self.D.nested or not outs:
+            return body
+        if not self.turns and not any(re.search(rf"\b{x}\b", body) for x in (*self.root_idx, *re.findall(r"long (\w+) =", "".join(self.head if self.row else []))) if x not in (0, "gid")):
+            return f"  for (long gid = lo; gid < hi; ++gid) {{\n{body}  }}\n"
+        j, n = self.col, self.row
+        head = "".join("  " + x + "\n" for x in self.head)
+        cuts = "".join(f"      long {o} = {c}; if ({j} >= {n - c}) {o} = {c - n}; else if (end > {n - c}) end = {n - c};\n" for c, o in self.turns.items())
+        gid = "" if j == "gid" else f"        const long gid = row + {j};\n"
+        return (f"  for (long at = lo; at < hi;) {{\n    const long row = at - at % {n}, stop = hi - row < {n} ? hi - row : {n};\n"
+                f"    long {'first' if j == 'gid' else 'gid'} = at;\n{head}    for (long {j} = at - row; {j} < stop;) {{\n      long end = stop;\n{cuts}"
+                f"      for (; {j} < end; ++{j}) {{\n{gid}{body}      }}\n    }}\n    at = row + stop;\n  }}\n")
 
 
 # ---------------------------------------------------------------- graph -> program
 
 CHUNK = 1024
+
+
+def _short(n: Node) -> bool:
+    return n.args[0].size <= 4 * n.size
 
 
 class _Lowering:
@@ -649,8 +782,13 @@ class _Lowering:
             for a in n.args:
                 users.setdefault(a.hash, []).append(n)
         outs = {o.hash for o in g.outputs}
+        ends: dict[tuple, dict[str, Node]] = {}  # outputs that nothing else reads: one kernel for each shape
+        for o in g.outputs if self.D.nested else ():
+            if o.op in ELEMENTWISE and o.hash not in users and o.hash not in self.place:
+                ends.setdefault(o.shape, {})[o.hash] = o
+        late = {h for group in ends.values() for h in group}
         for n in g.nodes:
-            if n.hash in self.place or n.op == "const":
+            if n.hash in self.place or n.op == "const" or n.hash in late:
                 continue
             us = users.get(n.hash, [])
             shared = len(us) > 1 and any(u.op not in ELEMENTWISE for u in us)
@@ -661,22 +799,32 @@ class _Lowering:
             elif n.op == "contract":
                 self.contract(n)
             elif n.op == "reduce":
-                self.reduce(n)
+                if not (self.D.nested and n.hash not in outs and _short(n) and all(u.op in ELEMENTWISE for u in us)):
+                    self.reduce(n)
             elif n.op in ("argmin", "argmax"):
                 self.arg(n)
             elif n.hash in outs or (n.op not in VIEWS and (shared or any(u.op in ("contract", "loop", "take") for u in us))):
                 self.materialize(n)
             elif n.op in VIEWS and any(u.op == "loop" for u in us):
                 self.materialize(n)
+        for shape, group in ends.items():
+            b = _Body(self, shape)
+            vals = [(n.dtype, b.value(n, b.root_idx)) for n in group.values()]
+            first = self.add(b, vals[0][0], math.prod(shape), vals[0][1], more=vals[1:])
+            self.place.update(zip(group, range(first, first + len(vals))))
         return [self.materialize(o) for o in g.outputs]
 
-    def add(self, b: _Body, d: DType, size: int, v: str, relaxed=False) -> int:
-        body = b.finish(d, v)
-        out = self.new(d, size)
+    def add(self, b: _Body, d: DType, size: int, v: str | None, relaxed=False, more=(), lanes=1, work=0, **k) -> int:
+        """Emit a kernel. `v` is the value to store, or None if the body stores it. `more` are
+        further outputs, each in a buffer of its own, or with `lanes` one after another in one."""
+        body = b.finish((d, v), *more) if v is not None else b.finish()
+        out = self.new(d, size * lanes)
+        rest = [self.new(t, size) for t, _ in more] if lanes == 1 else []
         self.names[0] += 1
         name = f"k{self.names[0]}"
-        src = self.D.kernel(name, [self.buffers[r].dtype for r in b.reads], d, size, body, relaxed)
-        self.steps.append(Kernel(name, src, list(b.reads), out, size))
+        reads = [self.buffers[r].dtype for r in b.reads]
+        src = self.D.kernel(name, reads, [d, *(t for t, _ in more)], size, body, relaxed, lanes) if self.D.nested else self.D.kernel(name, reads, d, size, body, relaxed)
+        self.steps.append(Kernel(name, src, list(b.reads), out, size, rest, work, units=b.units, **k))
         return out
 
     def guard(self, build, roots: list[Node]) -> int:
@@ -720,24 +868,27 @@ class _Lowering:
         self.place[n.hash] = out = self.guard(build, [n])
         return out
 
-    def combine(self, b: _Body, n: Node, op: str, first, rest, lo, hi) -> str:
+    def combine(self, b: _Body, n: Node, op: str, first: list, rest, lo, hi) -> list[str]:
         """Fold `rest(i)` for i in (lo, hi) onto `first`, seeded by a real term
-        so that no carrier needs an identity element."""
+        so that no carrier needs an identity element. Several folds share one loop."""
         D, d = self.D, n.dtype
-        acc, r = b.fresh("a"), b.fresh("r")
+        accs, r = [b.fresh("a") for _ in first], b.fresh("r")
         if d.kind == "gf" and op == "add" and D.name in ("c", "metal", "cuda"):
             # Under 2^32 terms below 2^31 each: no reduction until the end.
-            b.emit(f"{D.uwide} {acc} = {first};")
+            for acc, x in zip(accs, first):
+                b.emit(f"{D.uwide} {acc} = {x};")
             b.open(D.forloop(r, lo, hi))
-            b.emit(f"{acc} += {rest(r)};")
+            for acc, x in zip(accs, rest(r)):
+                b.emit(f"{acc} += {x};")
             b.close()
-            return f"(uint)({acc} % {d.param}u)"
-        b.emit(D.var(D.type(d), acc, first))
+            return [f"(uint)({acc} % {d.param}u)" for acc in accs]
+        for acc, x in zip(accs, first):
+            b.emit(D.var(D.type(d), acc, x))
         b.open(D.forloop(r, lo, hi))
-        x = rest(r)
-        b.emit(f"{acc} = {b.scalar(op, d, d, [acc, x])};")
+        for acc, x in zip(accs, rest(r)):
+            b.emit(f"{acc} = {b.scalar(op, d, d, [acc, x])};")
         b.close()
-        return acc
+        return accs
 
     def reduce(self, n: Node):
         a, axes, op, D = n.args[0], n.attr("axes"), n.attr("reducer"), self.D
@@ -747,22 +898,29 @@ class _Lowering:
         L = max(CHUNK, math.isqrt(R)) if R > 2 * CHUNK else R
         C = -(-R // L)
         relaxed = n.dtype.kind == "float"
+        # A few long rows, such as the x, y and z of a force, are folded side by side: they often share terms.
+        M = n.shape[0] if D.nested and n.ndim > 1 and 2 <= n.shape[0] <= 4 and n.size >= 64 * n.shape[0] else 1
+        shape = n.shape[1:] if M > 1 else n.shape
+        size = n.size // M
 
         def build():
-            b = _Body(self, (n.size, C) if C > 1 else n.shape)
+            b = _Body(self, (size, C) if C > 1 else shape)
             if C > 1:
-                o, c = b.root_idx if n.size > 1 else (0, b.root_idx[1])
-                oidx = b.unflatten(o, n.shape)
+                o, c = b.root_idx if size > 1 else (0, b.root_idx[1])
+                oidx = b.unflatten(o, shape)
             else:
                 oidx, c = b.root_idx, 0
 
             def at(r):
                 full: list = [0] * a.ndim
-                for k, i in zip(keep, oidx):
-                    full[k] = i
                 for k, i in zip(axes, b.unflatten(r, rshape)):
                     full[k] = i
-                return b.value(a, tuple(full))
+                vals = []
+                for m in range(M):
+                    for k, i in zip(keep, (m, *oidx) if M > 1 else oidx):
+                        full[k] = i
+                    vals.append(b.value(a, tuple(full)))
+                return vals
 
             lo = b.imul(c, L)
             hi = b.s(R)
@@ -770,15 +928,15 @@ class _Lowering:
                 end = b.iadd(lo, L)
                 hi = b.bind(D.index_t, D.cond(f"{b.s(end)} < {b.s(R)}", b.s(end), b.s(R)), "i")
             v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, 1)), hi)
-            return b, (n.dtype, n.size * C, v, relaxed)
+            return b, (n.dtype, size * C, v[0], relaxed, [(n.dtype, x) for x in v[1:]], M, a.size)
 
         part = self.guard(build, [a])
         if C > 1:
             b = _Body(self, (n.size,))
             base = b.imul("gid" if n.size > 1 else 0, C)
             name = b.buffer(part)
-            at = lambda r: b.bind(D.type(n.dtype), D.load(n.dtype, name, b.s(b.iadd(base, r))))  # noqa: E731
-            v = self.combine(b, n, op, at(0), at, b.s(1), b.s(C))
+            at = lambda r: [b.bind(D.type(n.dtype), D.load(n.dtype, name, b.s(b.iadd(base, r))))]  # noqa: E731
+            v = self.combine(b, n, op, at(0), at, b.s(1), b.s(C))[0]
             part = self.add(b, n.dtype, n.size, v, relaxed)
         self.place[n.hash] = part
 
@@ -786,6 +944,9 @@ class _Lowering:
         A, B = n.args
         D, d, K = self.D, n.dtype, A.shape[1]
         plus, times = SEMIRINGS[n.attr("semiring")]
+        if D.nested and B.shape[1] >= 16:
+            self.place[n.hash] = self.rows(n, plus, times)
+            return
         rhs = transpose(B)
         if D.transpose_rhs and B.shape[1] > 1:
             self.materialize(rhs)
@@ -793,7 +954,7 @@ class _Lowering:
         def build():
             b = _Body(self, n.shape)
             i, j = b.root_idx
-            term = lambda k: b.bind(D.type(d), b.scalar(times, d, d, [b.value(A, (i, k)), b.value(rhs, (j, k))]))  # noqa: E731
+            term = lambda k: [b.bind(D.type(d), b.scalar(times, d, d, [b.value(A, (i, k)), b.value(rhs, (j, k))]))]  # noqa: E731
             if d.kind == "gf" and D.name in ("c", "metal", "cuda"):
                 # Products are below 2^62: accumulate unreduced, folding back
                 # by a multiple of p, and take one remainder at the end.
@@ -805,9 +966,67 @@ class _Lowering:
                 b.emit(f"if ({acc} >= {D.literal(DType('uint', 64), M)}) {acc} -= {D.literal(DType('uint', 64), M)};")
                 b.close()
                 return b, (d, n.size, f"(uint)({acc} % {d.param}u)")
-            return b, (d, n.size, self.combine(b, n, plus, term(0), term, b.s(1), b.s(K)), d.kind == "float")
+            return b, (d, n.size, self.combine(b, n, plus, term(0), term, b.s(1), b.s(K))[0], d.kind == "float")
 
         self.place[n.hash] = self.guard(build, [A, rhs])
+
+    def rows(self, n: Node, plus: str, times: str) -> int:
+        """A contraction a row at a time: `row += a[i, k] * b[k, :]`, in order of k.
+        Each step is a loop over a row, so it vectorizes on every semiring, and
+        the blocks of k and j keep the part of `b` in use in the cache."""
+        (A, B), D, d = n.args, self.D, n.dtype
+        (_, K), J, gf = A.shape, B.shape[1], d.kind == "gf"
+        self.materialize(B)
+        b, t = _Body(self, None), D.uwide if gf else D.type(d)
+        W = 512 if gf else 1024
+        for_ = lambda v, lo, hi, by: b.open(f"for (long {v} = {lo}, {v}_end; {v} < {hi} && ({v}_end = {v} + {by} < {hi} ? {v} + {by} : {hi}, 1); {v} += {by}) {{")  # noqa: E731
+
+        def step(m: int):  # the terms k .. k + m - 1
+            at = [b.iadd("k", q) for q in range(m)]
+            x = [b.value(A, ("i", k)) for k in at]
+            b.open(D.forloop("j", 0, "j0_end - j0"))
+            y = [b.value(B, (k, b.iadd("j0", "j"))) for k in at]
+            if gf:  # four products of words below 2^31 fit in 64 bits; their halves add up apart
+                b.emit(f"{t} t = {' + '.join(f'({t}){p} * {q}' for p, q in zip(x, y))};")
+                b.emit("s[j] += (uint)t; u[j] += t >> 32;")
+            else:
+                v = "s[j]"
+                for p, q in zip(x, y):
+                    v = b.bind(t, b.scalar(plus, d, d, [b.bind(t, v), b.bind(t, b.scalar(times, d, d, [p, q]))]))
+                b.emit(f"s[j] = {v};")
+            b.close()
+
+        for_("i0", f"lo / {J}", f"hi / {J}", 16)
+        for_("j0", 0, J, W)
+        b.emit(f"{t} acc[16][{W}]{f', top[16][{W}]' if gf else ''};")
+        if gf:
+            b.emit("memset(acc, 0, sizeof acc); memset(top, 0, sizeof top);")
+        for_("k0", 0, K, 128)
+        b.open(D.forloop("i", "i0", "i0_end"))
+        b.emit(f"{t}* restrict s = acc[i - i0];{f' {t}* restrict u = top[i - i0];' if gf else ''} long k = k0;")
+        if not gf:  # seeded by a real term, so that no carrier needs an identity element
+            b.open("if (k == 0) {")
+            x = b.value(A, ("i", 0))
+            b.open(D.forloop("j", 0, "j0_end - j0"))
+            b.emit(f"s[j] = {b.scalar(times, d, d, [x, b.value(B, (0, b.iadd('j0', 'j')))])};")
+            b.close()
+            b.emit("k = 1;")
+            b.close()
+        b.open("for (; k + 4 <= k0_end; k += 4) {")
+        step(4)
+        b.close()
+        b.open("for (; k < k0_end; ++k) {")
+        step(1)
+        b.close()
+        b.close()
+        b.close()
+        b.open(D.forloop("i", "i0", "i0_end"))
+        b.open(D.forloop("j", 0, "j0_end - j0"))
+        v = f"(uint)((top[i - i0][j] % {d.param}u * {2**32 % d.param}u + acc[i - i0][j]) % {d.param}u)" if gf else "acc[i - i0][j]"
+        b.emit(D.store(d, f"i * {J} + j0 + j", v))
+        for _ in range(4):
+            b.close()
+        return self.add(b, d, n.size, None, d.kind == "float", work=n.size * K, grain=J)
 
     def arg(self, n: Node):
         a, ax, D = n.args[0], n.attr("axis"), self.D
@@ -853,6 +1072,7 @@ class _Lowering:
         b = _Body(self, (n.size,))
         src = self.place[n.hash]
         v = b.bind(self.D.type(n.dtype), self.D.load(n.dtype, b.buffer(src), "gid"))
+        b.units[src] = 1
         return self.add(b, n.dtype, n.size, v)
 
 
@@ -863,3 +1083,68 @@ def lower(g: Graph, dialect: str) -> Program:
     inputs = [lw.new(d, math.prod(s), input=i) for i, (d, s) in enumerate(g.inputs)]
     outs = lw.run(g, inputs)
     return Program(D.name, D.header + D.helpers(), buffers, lw.steps, [(b, o.shape) for b, o in zip(outs, g.outputs)])
+
+
+GRAIN = 1 << 14  # fewer elements than this are not worth a second thread
+BLOCK = 256  # elements that take all their turns of a loop together, so that they stay in the cache
+
+
+def driver(p: Program, workers: int) -> tuple[str, bool]:
+    """C for `run(B, team, result)`, which walks a whole Program, and whether it is
+    worth more than one thread. Each thread calls it with the same arguments, but
+    only one passes `result`, which receives the buffers after their swaps."""
+    lines, wide, count = [], False, [0]
+
+    def call(k: Kernel, env: str, lo: str, hi: str) -> str:
+        return f"{k.name}((void*[]){{{', '.join(f'{env}[{b}]' for b in (*k.reads, k.write, *k.more))}}}, {lo}, {hi});"
+
+    def share(chunks: int, body: str):
+        nonlocal wide
+        wide |= chunks > 1
+        lines.append(f"for (long c; (c = oc_take(team, phase, {chunks})) >= 0; oc_gave(team, phase, {chunks})) {{ {body} }}\noc_join(team, phase++);")
+
+    def swap(env: str, pairs) -> str:
+        return " ".join(f"{{ void* x = {env}[{a}]; {env}[{a}] = {env}[{b}]; {env}[{b}] = x; }}" for a, b in pairs)
+
+    def alone(s: Loop) -> int:
+        """u, if blocks of u elements never read one another in this loop; else 0."""
+        if not s.body or any(isinstance(k, Loop) or k.size != s.body[0].size for k in s.body):
+            return 0
+        moving = {b for k in s.body for b in (k.write, *k.more)} | {b for pair in s.swaps for b in pair}
+        if any(p.buffers[b].size != s.body[0].size for b in moving):
+            return 0
+        u = max([k.units.get(b, k.size) for k in s.body for b in k.reads if b in moving], default=1)
+        if any(u % k.units.get(b, k.size) for k in s.body for b in k.reads if b in moving):
+            return 0
+        return u if u == 1 or s.body[0].size // u >= workers else 0
+
+    def walk(steps):
+        for s in steps:
+            count[0] += 1
+            t = f"t{count[0]}"
+            if isinstance(s, Kernel):
+                work, n = max(s.size, s.work, sum(p.buffers[r].size for r in s.reads)), s.size // s.grain
+                chunks = min(n, 1 if work < 2 * GRAIN else 4 * workers, max(1, work // GRAIN))
+                share(chunks, f"long lo = {n} * c / {chunks} * {s.grain}, hi = {n} * (c + 1) / {chunks} * {s.grain}; {call(s, 'E', 'lo', 'hi')}")
+            elif u := alone(s):
+                size, g = s.body[0].size, u * max(1, BLOCK // u)
+                n = -(-size // g)
+                chunks = min(n, 1 if size * s.steps < 2 * GRAIN else 32 * workers)
+                still = ""
+                if not any(s.counter in k.reads for k in s.body):  # a block that a turn leaves as it was has settled
+                    still = "if (" + " && ".join(f"!memcmp((char*)F[{a}] + lo * {z}, (char*)F[{b}] + lo * {z}, (hi - lo) * {z})"
+                                                 for a, b in s.swaps for z in [p.buffers[a].dtype.storage.itemsize]) + ") break;"
+                share(chunks, f"for (long b = {n} * c / {chunks}; b < {n} * (c + 1) / {chunks}; ++b) {{\n"
+                              f"  long lo = b * {g}, hi = lo + {g} < {size} ? lo + {g} : {size}; void* F[{len(p.buffers)}]; int {t}; memcpy(F, E, sizeof F); F[{s.counter}] = &{t};\n"
+                              f"  for ({t} = 0; {t} < {s.steps}; ++{t}) {{ {' '.join(call(k, 'F', 'lo', 'hi') for k in s.body)} {still} {swap('F', s.swaps)} }} }}")
+                if s.steps % 2:
+                    lines.append(swap("E", s.swaps))
+            else:
+                lines.append(f"int {t}; E[{s.counter}] = &{t};\nfor ({t} = 0; {t} < {s.steps}; ++{t}) {{")
+                walk(s.body)
+                lines.append(swap("E", s.swaps) + " }")
+
+    walk(p.steps)
+    n = len(p.buffers)
+    return (f"void run(void** B, Team* team, void** result) {{\nulong phase = 0; void* E[{n}]; memcpy(E, B, sizeof E);\n"
+            + "\n".join(lines) + "\nif (result) memcpy(result, E, sizeof E);\n}\n"), wide
