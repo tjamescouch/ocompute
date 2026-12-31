@@ -14,7 +14,7 @@ dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
 metal = ["mlx>=0.20; sys_platform == 'darwin'"]
-cuda = ["cupy-cuda12x"]
+cuda = ["cupy-cuda12x[ctk]>=13"]  # with NVIDIA's compiler, so that only the driver has to be there already
 test = ["pytest>=7"]
 
 [project.urls]

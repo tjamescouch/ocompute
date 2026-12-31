@@ -34,7 +34,7 @@ def _reads_counter(steps, counter: int) -> bool:
 
 
 def run_program(p: Program, inputs, alloc, call, after=None) -> list:
-    """Walk a Program. `alloc(buffer, data)` makes a buffer; `call(kernel, bufs)` runs one;
+    """Walk a Program. `alloc(buffer, data)` makes a buffer; `call(kernel, reads, out, *more)` runs one;
     `after(kernel, env)` then sees every buffer that is still held."""
     env = [alloc(b, inputs[b.input] if b.input is not None else b.init) for b in p.buffers]
 
@@ -43,7 +43,7 @@ def run_program(p: Program, inputs, alloc, call, after=None) -> list:
             if isinstance(s, Kernel):
                 thermal.checkpoint()
                 memory.checkpoint()
-                env[s.write] = call(s, [env[r] for r in s.reads], env[s.write])
+                env[s.write] = call(s, [env[r] for r in s.reads], env[s.write], *(env[m] for m in s.more))
                 if after:
                     after(s, env)
             else:

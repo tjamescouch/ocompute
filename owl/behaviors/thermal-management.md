@@ -22,5 +22,5 @@ Keeping each machine from overheating under ocompute's own work, without the cal
 - Reading heat never needs admin rights, never raises, and never makes a dispatch wait for a busy worker.
 
 ## Limits
-- One kernel is never interrupted; a pause comes at the next one. [partial: CUDA queues kernels ahead of the GPU, so a pause there starts late]
+- One kernel is never interrupted; a pause comes at the next one. A GPU is handed about a second of kernels at a time, so a pause there can start that much later.
 - A level of warm slows the pieces of a job, not the inside of one.

@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .ir import ELEMENTWISE, SEMIRINGS, UNARY_REAL, VIEWS, DType, Graph, IRError, Node, f32, f64, i32, transpose, u1
+from . import ir
+from .ir import ELEMENTWISE, SEMIRINGS, UNARY_REAL, VIEWS, DType, Graph, IRError, Node, f16, f32, f64, i32, transpose, u1
 
 
 class Unsupported(IRError):
@@ -35,7 +36,7 @@ class Kernel:
     reads: list[int]
     write: int
     size: int
-    more: list[int] = field(default_factory=list)  # further outputs, C only
+    more: list[int] = field(default_factory=list)  # further outputs, in C and CUDA only
     work: int = 0  # terms visited, when that is more than `size`
     grain: int = 1  # a range handed to one thread starts and ends on a multiple of this
     units: dict[int, int] = field(default_factory=dict)  # read -> u: element i reads only inside its own block of u
@@ -160,6 +161,8 @@ class CLike:
 typedef unsigned int uint; typedef uint64_t ulong; typedef unsigned char uchar;
 """ + _C_RUNTIME
     nested = True  # a kernel is a loop over rows, not one flat index
+    many = True  # a kernel may have more than one output
+    fan = 0  # the most terms that one thread adds up; 0: about as many as there are such threads
     fn = "static inline "
     mathfn = {"f32": "{}f({})", "f64": "{}({})", "f16": "(_Float16){}f((float)({}))"}
 
@@ -248,7 +251,7 @@ typedef unsigned int uint; typedef uint64_t ulong; typedef unsigned char uchar;
 
 class MetalDialect(CLike):
     name = "metal"
-    nested = False
+    nested = many = False
     index_t, index_suffix = "uint", "u"
     max_buffers = 28
     types = {**CLike.types, "f16": "half"}
@@ -296,6 +299,7 @@ struct half {
 class CudaDialect(CLike):
     name = "cuda"
     nested = False
+    fan = 512
     index_t, index_suffix = "uint", "u"
     max_buffers = 64
     transpose_rhs = False
@@ -314,10 +318,12 @@ class CudaDialect(CLike):
             return f"half({float(v)!r}f)"
         return f"{int(v)}ull" if d.name == "u64" else super().literal(d, v)
 
-    def kernel(self, name, reads, out, size, body, relaxed):
-        args = ", ".join([f"const {self.storage(d)}* b{i}" for i, d in enumerate(reads)] + [f"{self.storage(out)}* out"])
-        return (f'extern "C" __global__ void {name}({args}) {{\n'
-                f"  uint gid = blockIdx.x * blockDim.x + threadIdx.x;\n  if (gid >= {size}u) return;\n{body}}}\n")
+    def kernel(self, name, reads, outs, size, body, relaxed, lanes=1):
+        args = [f"const {self.storage(d)}* b{i}" for i, d in enumerate(reads)]
+        args += [f"{self.storage(d)}* out{i or ''}" for i, d in enumerate(outs[:1] if lanes > 1 else outs)]
+        lane = "".join(f"  {self.storage(outs[0])}* out{i} = out + {i * size}u;\n" for i in range(1, lanes))
+        return (f'extern "C" __global__ void {name}({", ".join(args)}) {{\n'
+                f"  uint gid = blockIdx.x * blockDim.x + threadIdx.x;\n  if (gid >= {size}u) return;\n{lane}{body}}}\n")
 
 
 class WgslDialect(CLike):
@@ -325,7 +331,7 @@ class WgslDialect(CLike):
     max_buffers = 8
     types = {"f32": "f32", "i32": "i32", "u32": "u32", "u1": "u32"}
     transpose_rhs = False
-    nested = False
+    nested = many = False
     index_t, index_suffix = "u32", "u"
 
     def helpers(self):
@@ -831,7 +837,7 @@ class _Lowering:
                 users.setdefault(a.hash, []).append(n)
         outs = {o.hash for o in g.outputs}
         ends: dict[tuple, dict[str, Node]] = {}  # outputs that nothing else reads: one kernel for each shape
-        for o in g.outputs if self.D.nested else ():
+        for o in g.outputs if self.D.many else ():
             if o.op in ELEMENTWISE and o.hash not in users and o.hash not in self.place:
                 ends.setdefault(o.shape, {})[o.hash] = o
         late = {h for group in ends.values() for h in group}
@@ -847,7 +853,7 @@ class _Lowering:
             elif n.op == "contract":
                 self.contract(n)
             elif n.op == "reduce":
-                if not (self.D.nested and n.hash not in outs and _short(n) and all(u.op in ELEMENTWISE for u in us)):
+                if not (self.D.nested and n.hash not in outs and n.dtype != f16 and _short(n) and all(u.op in ELEMENTWISE for u in us)):
                     self.reduce(n)
             elif n.op in ("argmin", "argmax"):
                 self.arg(n)
@@ -855,11 +861,17 @@ class _Lowering:
                 self.materialize(n)
             elif n.op in VIEWS and any(u.op == "loop" for u in us):
                 self.materialize(n)
-        for shape, group in ends.items():
-            b = _Body(self, shape)
-            vals = [(n.dtype, b.value(n, b.root_idx)) for n in group.values()]
-            first = self.add(b, vals[0][0], math.prod(shape), vals[0][1], more=vals[1:])
-            self.place.update(zip(group, range(first, first + len(vals))))
+        for shape, all_ in ends.items():
+            for at in range(0, len(all_), self.D.max_buffers):
+                group = list(all_.values())[at:at + self.D.max_buffers]
+
+                def build():
+                    b = _Body(self, shape)
+                    (d, v), *more = [(n.dtype, b.value(n, b.root_idx)) for n in group]
+                    return b, (d, math.prod(shape), v, False, more)
+
+                first = self.guard(build, group)
+                self.place.update((n.hash, first + k) for k, n in enumerate(group))
         return [self.materialize(o) for o in g.outputs]
 
     def add(self, b: _Body, d: DType, size: int, v: str | None, relaxed=False, more=(), lanes=1, work=0, **k) -> int:
@@ -871,7 +883,7 @@ class _Lowering:
         self.names[0] += 1
         name = f"k{self.names[0]}"
         reads = [self.buffers[r].dtype for r in b.reads]
-        src = self.D.kernel(name, reads, [d, *(t for t, _ in more)], size, body, relaxed, lanes) if self.D.nested else self.D.kernel(name, reads, d, size, body, relaxed)
+        src = self.D.kernel(name, reads, [d, *(t for t, _ in more)], size, body, relaxed, lanes) if self.D.many else self.D.kernel(name, reads, d, size, body, relaxed)
         self.steps.append(Kernel(name, src, list(b.reads), out, size, rest, work, units=b.units, relaxed=relaxed, **k))
         return out
 
@@ -938,16 +950,34 @@ class _Lowering:
         b.close()
         return accs
 
+    def half_sum(self, n: Node, wide: Node):
+        """An f16 sum, kept in f32 until it is done. In f16 itself it could not count past
+        2048, and a part of it could overflow where the whole does not."""
+        if wide.hash not in self.place:
+            (self.contract if wide.op == "contract" else self.reduce)(wide)
+        self.place[n.hash] = self.materialize(ir.cast(wide, f16))
+
+    @staticmethod
+    def span(b: _Body, c, L: int, R: int) -> tuple:
+        """The first term of chunk `c`, L terms long, of R; and where it ends."""
+        lo, hi = b.imul(c, L), b.s(R)
+        if L < R:
+            end = b.iadd(lo, L)
+            hi = b.bind(b.D.index_t, b.D.cond(f"{b.s(end)} < {b.s(R)}", b.s(end), b.s(R)), "i")
+        return lo, hi
+
     def reduce(self, n: Node):
         a, axes, op, D = n.args[0], n.attr("axes"), n.attr("reducer"), self.D
+        if n.dtype == f16 and op == "add":
+            return self.half_sum(n, ir.reduce(op, ir.cast(a, f32), axes))
         keep = [i for i in range(a.ndim) if i not in axes]
         rshape = [a.shape[i] for i in axes]
         R = math.prod(rshape)
-        L = max(CHUNK, math.isqrt(R)) if R > 2 * CHUNK else R
+        L = (D.fan or max(CHUNK, math.isqrt(R))) if R > 2 * CHUNK else R
         C = -(-R // L)
         relaxed = n.dtype.kind == "float"
         # A few long rows, such as the x, y and z of a force, are folded side by side: they often share terms.
-        M = n.shape[0] if D.nested and n.ndim > 1 and 2 <= n.shape[0] <= 4 and n.size >= 64 * n.shape[0] else 1
+        M = n.shape[0] if D.many and n.ndim > 1 and 2 <= n.shape[0] <= 4 and n.size >= 64 * n.shape[0] else 1
         shape = n.shape[1:] if M > 1 else n.shape
         size = n.size // M
 
@@ -970,28 +1000,29 @@ class _Lowering:
                     vals.append(b.value(a, tuple(full)))
                 return vals
 
-            lo = b.imul(c, L)
-            hi = b.s(R)
-            if C > 1:
-                end = b.iadd(lo, L)
-                hi = b.bind(D.index_t, D.cond(f"{b.s(end)} < {b.s(R)}", b.s(end), b.s(R)), "i")
+            lo, hi = self.span(b, c, L, R)
             v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, 1)), hi)
             return b, (n.dtype, size * C, v[0], relaxed, [(n.dtype, x) for x in v[1:]], M, a.size)
 
         part = self.guard(build, [a])
-        if C > 1:
-            b = _Body(self, (n.size,))
-            base = b.imul("gid" if n.size > 1 else 0, C)
+        while C > 1:  # fold what the chunks came to, in chunks again if there are many
+            R, L = C, D.fan if D.fan and C > 2 * D.fan else C
+            C = -(-R // L)
+            b = _Body(self, (n.size, C) if C > 1 else (n.size,))
+            o, c = b.root_idx if C > 1 else (b.root_idx[0], 0)
+            base, (lo, hi) = b.imul(o, R), self.span(b, c, L, R)
             name = b.buffer(part)
-            at = lambda r: [b.bind(D.type(n.dtype), D.load(n.dtype, name, b.s(b.iadd(base, r))))]  # noqa: E731
-            v = self.combine(b, n, op, at(0), at, b.s(1), b.s(C))[0]
-            part = self.add(b, n.dtype, n.size, v, relaxed)
+            at = lambda r: [b.bind(D.type(n.dtype), D.load(n.dtype, name, b.s(b.iadd(base, r))))]  # noqa: E731, B023
+            v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, 1)), hi)[0]
+            part = self.add(b, n.dtype, n.size * C, v, relaxed)
         self.place[n.hash] = part
 
     def contract(self, n: Node):
         A, B = n.args
         D, d, K = self.D, n.dtype, A.shape[1]
         plus, times = SEMIRINGS[n.attr("semiring")]
+        if d == f16 and plus == "add":
+            return self.half_sum(n, ir.contract(ir.cast(A, f32), ir.cast(B, f32), n.attr("semiring")))
         if D.nested and B.shape[1] >= 16:
             self.place[n.hash] = self.rows(n, plus, times)
             return

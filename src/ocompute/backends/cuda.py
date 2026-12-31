@@ -14,6 +14,7 @@ from .cpu import run_program
 from .metal import FLUSH, KEEP_BYTES, flush_after
 
 SPARE = 256 << 20  # of the card's memory, left to its driver
+BLOCK = 256  # threads that are placed on the card together
 TURNS = 1 << 16  # loop counters sent to the card at a time
 
 
@@ -112,9 +113,9 @@ class CudaBackend(Backend):
                 return turns[t - first:t - first + 1]
             return cp.array(np.ascontiguousarray(data, b.dtype.storage).reshape(-1), blocking=True)
 
-        def call(k, reads, out):
-            fns[k.name]((-(-k.size // 256),), (256,), (*reads, out))
-            return out
+        def call(k, reads, *outs):
+            fns[k.name]((-(-k.size // BLOCK),), (BLOCK,), (*reads, *outs))
+            return outs[0]
 
         def after(k, env):
             nonlocal ran, queued, flush, mark

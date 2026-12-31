@@ -48,16 +48,46 @@ def test_matches_the_oracle(name, d):
 
 
 @pytest.mark.parametrize("name", BACKENDS)
-@pytest.mark.parametrize("d", [oc.f32, oc.f64], ids=str)
+@pytest.mark.parametrize("d", [oc.f16, oc.f32, oc.f64], ids=str)
 def test_nan_and_infinity_match_the_oracle(name, d):
     b = make(name)
-    for s in range(12):
+    for s in (*range(12), *([30] if d is oc.f16 else [])):  # 30 has a product with terms past the top of f16
         g, _ = random_graph(s, d)
         if b.refuses(g):
             continue
         x = [hostile(np.random.default_rng(s), t, k) for t, k in g.inputs]
         for got, want in zip(b.execute(b.compile(g), x).outputs, evaluate(g, x)):
             np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
+    b.close()
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_f16_sums_are_kept_in_something_wider(name):
+    """In f16 a count of ones stops at 2048, and a part of a sum can overflow where the whole does not."""
+    b = make(name)
+    ones = np.ones((3, 6000), np.float16)
+    big = np.tile(np.array([6e4, 6e4, -6e4, -6e4], np.float16), (32, 1))
+    g, _ = oc.trace(lambda a, c: (a.sum(1), c.sum(1), c @ oc.broadcast(oc.const(1, oc.f16), (4, 32)), c @ oc.broadcast(oc.const(1, oc.f16), (4, 2))),
+                    [(oc.f16, ones.shape), (oc.f16, big.shape)])
+    for got, want in zip(b.execute(b.compile(g), [ones, big]).outputs, evaluate(g, [ones, big])):
+        np.testing.assert_array_equal(got, want)
+    b.close()
+
+
+@pytest.mark.parametrize("name", BACKENDS)
+def test_long_sums_and_many_outputs(name):
+    """Past the size where a sum is cut in chunks, and in chunks of chunks; and loops with several states."""
+    b = make(name)
+    r = np.random.default_rng(8)
+    for d, s, axis in ((oc.i32, (3 << 19,), None), (oc.i32, (3, 70001), 1), (oc.gf(65521), (5, 2, 4099), (1, 2)), (oc.i32, (4099, 5), 0)):
+        g, _ = oc.trace(lambda a: (a.sum(axis), a.max(axis) if d is oc.i32 else a.sum()), [(d, s)])
+        x = r.integers(0, 65521, s).astype(d.storage)
+        for got, want in zip(b.execute(b.compile(g), [x]).outputs, evaluate(g, [x])):
+            np.testing.assert_array_equal(got, want)
+    g, _ = oc.trace(lambda a, c: (*oc.iterate(lambda t, x, y, z: (x + y, y ^ z, z - x + t), (a, c, a), 9), *(a * k + c for k in range(2, 80))), [(oc.i32, (70,))] * 2)
+    x = [r.integers(-99, 99, 70).astype(np.int32) for _ in "ab"]
+    for got, want in zip(b.execute(b.compile(g), x).outputs, evaluate(g, x)):
+        np.testing.assert_array_equal(got, want)
     b.close()
 
 
