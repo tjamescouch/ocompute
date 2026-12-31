@@ -222,9 +222,10 @@ def impl_cpp():
                 nbody=w("nbody", f4, (3, 4096), 4096), blackscholes=w("blackscholes", f4, 4 << 20, 4 << 20))
 
 
-def impl_jax():
+def impl_jax(dev="cpu"):
     import jax, jax.numpy as jnp
     from jax import lax
+    jax.config.update("jax_platforms", dev)  # else JAX takes a GPU when it finds one
     jax.config.update("jax_enable_x64", True)  # GF needs 64-bit; every f32 problem stays f32
     J = lambda f: (lambda g: lambda *a: np.asarray(g(*a)))(jax.jit(f))
     rep = lambda n, step, s: lax.fori_loop(0, n, lambda _, s: step(*s), s)
@@ -246,15 +247,17 @@ def impl_torch(dev="cpu", compiled=False):
     torch.set_grad_enabled(False)
     if dev == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError("MPS is not available")
+    if dev == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available")
     C = (lambda f: torch.compile(f)) if compiled else (lambda f: f)
     roll = lambda x, s, a: torch.roll(x, s, a)
     def T(f):
         def g(*a):
-            r = f(*[torch.from_numpy(x.view(np.int32) if dev != "cpu" and x.dtype == np.uint32 else x).to(dev) for x in a])
+            r = f(*[torch.from_numpy(x.view(np.int32) if dev == "mps" and x.dtype == np.uint32 else x).to(dev) for x in a])
             return r.cpu().numpy()
         return g
     def gf(a, b):
-        if dev == "cpu":
+        if dev != "mps":
             a, b = a.to(torch.int64), b.to(torch.float64)
             return gf_join([(((a >> s) & 2047).to(torch.float64) @ b).to(torch.int64) for s in (0, 11, 22)], [1, 1 << 11, 1 << 22]).to(torch.uint32)
         A, B = [gf_f32(x, lambda z: z.float(), lambda z: z, torch.cat, k) for k, x in enumerate((a, b))]
@@ -384,6 +387,7 @@ def impl_oc(via):
 IMPLS = {
     "numpy": impl_numpy, "cpp": impl_cpp, "jax-cpu": impl_jax, "torch-cpu": impl_torch, "torch-cpu-compile": lambda: impl_torch("cpu", True),
     "torch-mps": lambda: impl_torch("mps"), "mlx-gpu": impl_mlx,
+    "jax-cuda": lambda: impl_jax("cuda"), "torch-cuda": lambda: impl_torch("cuda"), "torch-cuda-compile": lambda: impl_torch("cuda", True),
     "oc-cpu": lambda: impl_oc("cpu"), "oc-oracle": lambda: impl_oc("oracle"), "oc-metal": lambda: impl_oc("metal"), "oc-cuda": lambda: impl_oc("cuda"),
     "oc-shard-cpu": lambda: impl_oc("shard-cpu"), "oc-shard-metal-cpu": lambda: impl_oc("shard-metal-cpu"), "oc-remote-pipe": lambda: impl_oc("remote"),
     "oc-browser-ring": lambda: impl_oc("browser-ring"), "oc-browser-1": lambda: impl_oc("browser-ring-1"), "oc-browser-js-1": lambda: impl_oc("browser-ring-js-1"),
@@ -445,7 +449,7 @@ def child(impl, problems, refs, budget):
 def versions():
     from importlib.metadata import version, PackageNotFoundError
     v = {}
-    for p in ("numpy", "jax", "torch", "mlx"):
+    for p in ("numpy", "jax", "torch", "mlx", "cupy-cuda12x", "cupy-cuda13x"):
         try: v[p] = version(p)
         except PackageNotFoundError: pass
     v["c++"] = subprocess.run(["clang++" if MAC else "g++", "--version"], capture_output=True, text=True).stdout.splitlines()[0]

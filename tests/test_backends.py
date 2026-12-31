@@ -19,21 +19,17 @@ from ocompute.interp import evaluate
 needs_cc = pytest.mark.skipif(not shutil.which("clang"), reason="clang is not installed")
 
 
-class FakeCuda(CudaBackend):
-    device = "CUDA C on a CPU (test)"
-
-    def _cp(self):
-        return fake_cupy
-
-
 def make(name):
-    b = {"cpu": CpuBackend, "metal": MetalBackend, "cuda": FakeCuda}[name]()
-    if name == "metal" and not b.probe().available:
-        pytest.skip("no Metal here")
+    """`cuda` is the emitted CUDA C on a CPU; `nvidia` is the same back end on a real card."""
+    if name == "cuda":
+        return fake_cupy.backend()
+    b = {"cpu": CpuBackend, "metal": MetalBackend, "nvidia": CudaBackend}[name]()
+    if name != "cpu" and not (t := b.probe()).available:
+        pytest.skip(t.reason)
     return b
 
 
-BACKENDS = [pytest.param("cpu", marks=needs_cc), "metal", pytest.param("cuda", marks=needs_cc)]
+BACKENDS = [pytest.param("cpu", marks=needs_cc), "metal", pytest.param("cuda", marks=needs_cc), "nvidia"]
 
 
 @pytest.mark.parametrize("name", BACKENDS)
@@ -47,7 +43,7 @@ def test_matches_the_oracle(name, d):
             continue
         agree(b.execute(b.compile(g), x).outputs, evaluate(g, x), 5e-2 if d is oc.f16 else 2e-4)
         ran += 1
-    assert ran or (name, d.name) in {("metal", "f64"), ("cuda", "f16")}
+    assert ran or (name, d.name) == ("metal", "f64")
     b.close()
 
 

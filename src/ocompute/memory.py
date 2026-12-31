@@ -36,7 +36,12 @@ UNKNOWN = 1 << 62
 
 
 class MemoryShort(BackendError):
-    """ocompute refused or stopped its own work to keep the machine from running out of memory."""
+    """ocompute refused or stopped its own work to keep the machine from running out of memory.
+    With `card`, it was a graphics card's own memory, which other targets here do not share."""
+
+    def __init__(self, msg: str, retryable: bool = False, card: bool = False):
+        super().__init__(msg, retryable)
+        self.card = card
 
 
 def size(text: str, whole: int) -> int:
@@ -250,7 +255,7 @@ def admit(need: int, free: Callable[[], int] | None = None):
             if need > SMALL:
                 if free:
                     if need > (left := free()):
-                        why = f"it needs about {show(need)}, and the device has {show(left)} free"
+                        why = f"it needs about {show(need)}, and the card has {show(left)} free"
                 elif others + need > limit():
                     why = f"it needs about {show(need)}; the limit is {show(limit())}"
                 else:
@@ -260,7 +265,7 @@ def admit(need: int, free: Callable[[], int] | None = None):
             if not why:
                 break
             if not others or not _guard.wait(max(0.0, end - time.monotonic())):
-                raise MemoryShort(f"not started, because it would not fit in memory: {why}")
+                raise MemoryShort(f"not started, because it would not fit in memory: {why}", card=bool(free))
         if not free:
             _booked[key] = need
     try:

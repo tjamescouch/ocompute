@@ -105,7 +105,7 @@ class Runtime:
                 notes.append(f"{b.name} failed: {str(e)[:500]}")
                 last = e
                 if isinstance(e, memory.MemoryShort):
-                    short = True
+                    short = short or not e.card
                     memory.let_go(e)
                 continue
             if doubt := self.jit.suspects.get((g.hash, b.name)):
@@ -119,7 +119,7 @@ class Runtime:
                 parents=parents, stage=g.hash, target=b.name, label=raw.label or art.label, device=raw.device,
                 precision=prec, wall_s=time.perf_counter() - t0, kernel_s=raw.kernel_s, compile_s=0.0 if hit else art.compile_s,
                 cached=hit, counters=counters, notes=tuple(notes + raw.notes))
-        kind = memory.MemoryShort if short else BackendError
+        kind = memory.MemoryShort if short or isinstance(last, memory.MemoryShort) else BackendError
         raise kind(scrub("; ".join(notes)), retryable=getattr(last, "retryable", False)) from last
 
     def _run_sharded(self, g: Graph, plan, inputs: list[np.ndarray], p: Policy, parents) -> tuple[list[np.ndarray], tuple[Record, ...]]:

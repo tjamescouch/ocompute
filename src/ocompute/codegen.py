@@ -39,6 +39,7 @@ class Kernel:
     work: int = 0  # terms visited, when that is more than `size`
     grain: int = 1  # a range handed to one thread starts and ends on a multiple of this
     units: dict[int, int] = field(default_factory=dict)  # read -> u: element i reads only inside its own block of u
+    relaxed: bool = False  # a float sum, whose terms may be fused and regrouped
 
 
 @dataclass
@@ -269,25 +270,48 @@ class MetalDialect(CLike):
         return f"  uint gid = thread_position_in_grid.x;\n{body}"
 
 
+# f16 for CUDA, whose compiler knows it only through a header of the CUDA toolkit, which CuPy
+# does not need and may not find. Arithmetic is in f32, and each result is rounded to f16 when it
+# is stored in a variable: for + - * / and sqrt that is the correctly rounded f16 answer.
+_CUDA_HALF = """
+#ifndef OC_TO_HALF
+#define OC_TO_HALF(h, x) asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x))
+#define OC_TO_HALF_D(h, x) asm("cvt.rn.f16.f64 %0, %1;" : "=h"(h) : "d"(x))
+#define OC_FROM_HALF(x, h) asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(h))
+#endif
+struct half {
+  unsigned short bits;
+  half() = default;
+  __device__ half(float x) { OC_TO_HALF(bits, x); }
+  __device__ half(double x) { OC_TO_HALF_D(bits, x); }
+  __device__ half(int x) : half((float)x) {}
+  __device__ half(uint x) : half((float)x) {}
+  __device__ half(long long x) : half((float)x) {}
+  __device__ half(oc_ulong x) : half((float)x) {}
+  __device__ operator float() const { float x; OC_FROM_HALF(x, bits); return x; }
+};
+"""
+
+
 class CudaDialect(CLike):
     name = "cuda"
     nested = False
     index_t, index_suffix = "uint", "u"
     max_buffers = 64
     transpose_rhs = False
-    types = {**CLike.types, "i64": "long long"}
+    types = {**CLike.types, "f16": "half", "i64": "long long"}
+    mathfn = {**CLike.mathfn, "f16": "half({}f((float)({})))"}
     wide = "long long"
     uwide = "unsigned long long"
     long_suffix = "ll"
     fn = "__device__ inline "
     # A host's own headers may already have `ulong` as another 64-bit type.
     header = ("typedef unsigned int uint; typedef unsigned long long oc_ulong; typedef unsigned char uchar;\n"
-              "#define ulong oc_ulong\n")
-
-    def supports(self, d):
-        return d.name != "f16"
+              "#define ulong oc_ulong\n") + _CUDA_HALF
 
     def literal(self, d, v):
+        if d.name == "f16":
+            return f"half({float(v)!r}f)"
         return f"{int(v)}ull" if d.name == "u64" else super().literal(d, v)
 
     def kernel(self, name, reads, out, size, body, relaxed):
@@ -848,7 +872,7 @@ class _Lowering:
         name = f"k{self.names[0]}"
         reads = [self.buffers[r].dtype for r in b.reads]
         src = self.D.kernel(name, reads, [d, *(t for t, _ in more)], size, body, relaxed, lanes) if self.D.nested else self.D.kernel(name, reads, d, size, body, relaxed)
-        self.steps.append(Kernel(name, src, list(b.reads), out, size, rest, work, units=b.units, **k))
+        self.steps.append(Kernel(name, src, list(b.reads), out, size, rest, work, units=b.units, relaxed=relaxed, **k))
         return out
 
     def guard(self, build, roots: list[Node]) -> int:
