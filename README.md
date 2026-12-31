@@ -96,7 +96,7 @@ rounding alone could tip a result either way (a comparison at a tie, say) the ch
 - `==` and `!=` are traced like `<`. Python `if` on a traced value is an error; use `oc.where`.
 - numpy's `int64` is `i64`, a full 64 bits. Metal, CPU, CUDA and the FPGA have it; browsers do not. It does not mix with `i32` unless you cast.
 - A comparison with NaN is false, except `!=`. `min` and `max` give NaN if any operand is NaN, and `argmin` and `argmax` give the first one.
-- A real cast to an integer or fixed-point carrier goes to the nearest value that fits, and NaN goes to 0. Integer casts wrap.
+- A real cast to an integer carrier truncates toward zero, then saturates to the nearest value that fits, and NaN goes to 0. A real cast to fixed point floors the scaled value, then saturates the same way. Integer casts wrap.
 - WebGPU lets a browser assume that NaN and infinity never happen. Tests, `min`, `max` and casts here look at the bits instead, but arithmetic is up to the browser.
 
 **Heat.** Each host reports calm, warm or hot, without admin rights: macOS thermal pressure, Linux sensors and throttle counters, `nvidia-smi`. A warm

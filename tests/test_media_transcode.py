@@ -11,7 +11,16 @@ sys.path.insert(0, str(ROOT / "src"))
 from ocompute.media_transcode import FFMPEG, VideoDropServer, transcode_parallel_videotoolbox
 
 
+def _have_videotoolbox() -> bool:
+    try:
+        out = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "h264_videotoolbox" in out.stdout and "hevc_videotoolbox" in out.stdout
+
+
 class VideoDropTests(unittest.TestCase):
+    @unittest.skipUnless(_have_videotoolbox(), "Apple VideoToolbox encoders are not available")
     def test_parallel_videotoolbox_gop_transcode_and_http_drop(self):
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "clip.mp4"

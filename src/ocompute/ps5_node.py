@@ -8,8 +8,8 @@ Security invariants:
   - Strictly binds and filters to RFC 1918 private LAN IPs (`10.0.0.0/8`, `172.16.0.0/12`,
     `192.168.0.0/16`, plus `127.0.0.1` for local self-test). Non-LAN IPs get HTTP 403.
   - Zero console firmware modification, zero jailbreaks, zero shell/eval—executes pure
-    numeric `IRStage` micro-shards (`lut4_stream`, `gf_p_mac`, `poly_horner_reduce`) and
-    verifies outputs inside Selection Calculus's `Witness` monad.
+    numeric `IRStage` micro-shards (`lut4_stream`, `gf_p_mac`, `poly_horner_reduce`).
+    The coordinator recomputes each shard and rejects a result that does not match.
 """
 
 from __future__ import annotations
@@ -77,6 +77,103 @@ LAN_NETS = (
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("127.0.0.0/8"),
 )
+
+
+def _as_u64(value: Any) -> int:
+    return int(value) & 0xFFFFFFFFFFFFFFFF
+
+
+def expected_shard_result(op: str, params: dict[str, Any], data: list[Any]) -> Any:
+    """Independent host evaluation of one PS5 micro-shard."""
+    if op == "gf_p_mac":
+        mod, scale, bias = int(params["p"]), int(params["scale"]), int(params["bias"])
+        return sum(((int(x) * scale + bias) % mod) for x in data) % mod
+    if op == "poly_horner_reduce":
+        coeffs = [float(c) for c in params["coeffs"]]
+        total = 0.0
+        for raw in data:
+            acc, x = 0.0, float(raw)
+            for c in coeffs:
+                acc = acc * x + c
+            total += acc
+        return total
+    if op == "jit_glsl_reduce":
+        rpn = list(params.get("rpn") or ["x"])
+        total = 0.0
+        for raw in data:
+            stack: list[float] = []
+            x = float(raw)
+            for tok in rpn:
+                if isinstance(tok, (int, float)):
+                    stack.append(float(tok))
+                elif tok == "x":
+                    stack.append(x)
+                elif tok == "+":
+                    b, a = stack.pop(), stack.pop()
+                    stack.append(a + b)
+                elif tok == "-":
+                    b, a = stack.pop(), stack.pop()
+                    stack.append(a - b)
+                elif tok == "*":
+                    b, a = stack.pop(), stack.pop()
+                    stack.append(a * b)
+                elif tok == "/":
+                    b, a = stack.pop(), stack.pop()
+                    stack.append(a / b)
+                elif tok == "neg":
+                    stack.append(-stack.pop())
+                elif tok == "sin":
+                    stack.append(__import__("math").sin(stack.pop()))
+                elif tok == "cos":
+                    stack.append(__import__("math").cos(stack.pop()))
+                elif tok == "exp":
+                    stack.append(__import__("math").exp(stack.pop()))
+                elif tok == "sqrt":
+                    stack.append(__import__("math").sqrt(max(0.0, stack.pop())))
+                elif tok == "abs":
+                    stack.append(abs(stack.pop()))
+                else:
+                    raise ValueError(f"unknown rpn token {tok!r}")
+            total += stack[0]
+        return total
+    if op == "lut4_stream":
+        lut, steps = int(params["lut16"]) & 0xFFFFFFFF, int(params["steps"])
+        words = [_as_u64(x) for x in data]
+        for _ in range(steps):
+            nxt = []
+            for word in words:
+                out = 0
+                for bit in range(64):
+                    idx = ((word >> (bit & 63)) & 1) | (((word >> ((bit + 1) & 63)) & 1) << 1) | (((word >> ((bit + 2) & 63)) & 1) << 2) | (((word >> ((bit + 3) & 63)) & 1) << 3)
+                    if (lut >> idx) & 1:
+                        out |= 1 << bit
+                nxt.append(out)
+            words = nxt
+        return words
+    raise ValueError(f"no checker for shard op {op!r}")
+
+
+def shard_result_matches(op: str, params: dict[str, Any], data: list[Any], got: Any, strict: bool) -> bool:
+    want = expected_shard_result(op, params, data)
+    if op in ("gf_p_mac", "lut4_stream"):
+        if op == "lut4_stream":
+            try:
+                got_words = [_as_u64(v) for v in got]
+            except (TypeError, ValueError):
+                return False
+            return got_words == want
+        try:
+            return int(got) == int(want)
+        except (TypeError, ValueError):
+            return False
+    try:
+        got_f, want_f = float(got), float(want)
+    except (TypeError, ValueError):
+        return False
+    if strict:
+        return got_f == want_f
+    scale = max(1.0, abs(want_f))
+    return abs(got_f - want_f) <= 2e-3 * scale
 
 
 def is_allowed_lan_client(raw_ip: str) -> bool:
@@ -1431,6 +1528,11 @@ class PS5CoordinatorServer:
                         out = payload.get("out")
                         if job.op == "lut4_stream" and isinstance(out, list):
                             out = [int(v) for v in out]
+                        if not shard_result_matches(job.op, job.params, job.data, out, job.strict_precision):
+                            job.error = "shard result did not match the coordinator check"
+                            job.event.set()
+                            self._send_json({"ok": False, "error": job.error}, code=409)
+                            return
                         job.result = out
                         job.tier = str(payload.get("tier") or "ps5-zen2-jit")
                         job.kernel_ms = kms
@@ -1467,6 +1569,8 @@ class PS5CoordinatorServer:
             with self._lock:
                 self._inflight.pop(jid, None)
             raise TimeoutError("PS5 worker timed out waiting for shard completion (open coordinator URL in PS5 browser).")
+        if job.error:
+            raise ValueError(job.error)
         return job.result, job.tier, job.kernel_ms, job.worker_id
 
 
