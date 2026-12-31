@@ -137,7 +137,7 @@ def test_a_cold_compile_is_not_taken_for_slowness(make):
 
     rt = make(Cold("cold", 0.005), Toy("other", 0.005))
     w = product(rt)
-    assert max(s for (_, n), s in rt.cluster.pace.items() if n == "cold") < 0.05
+    assert max((s for (_, n), s in rt.cluster.pace.items() if n == "cold"), default=0) < 0.05
     assert "cold" in ran(w) | ran(product(rt))
 
 
@@ -350,3 +350,13 @@ def test_reals_are_cut_the_same_even_for_one_member(make, monkeypatch):
     f = lambda *bs: oc.omnijit(lambda x: (x @ x).sum(1), via="cluster", rt=make(*bs))(x)
     one, three = f(Toy("a")), f(Toy("a"), Toy("b"), Toy("c"))
     assert len(one.provenance) == len(three.provenance) > 1 and one.value.tobytes() == three.value.tobytes()
+
+
+def test_a_slow_first_run_does_not_bar_a_fast_member(make, monkeypatch):
+    monkeypatch.setattr(cluster, "PIECES", 2)
+    fast, slow = Toy("fast"), Toy("slow", 0.02)
+    fast.hook = lambda: time.sleep(0.3 if fast.runs == 1 else 0)
+    rt = make(fast, slow)
+    for _ in range(4):
+        w = product(rt)
+    assert "fast" in ran(w)

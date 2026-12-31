@@ -274,8 +274,9 @@ class Cluster:
                 try:
                     outs, rec = self.rt._stage(replace_target(pl, m.b), inputs, replace(p, strict=True), parents, extra_counters)
                     ran = rec.wall_s
-                    if pl.width:
-                        s = max(ran - rec.compile_s - float(dict(rec.counters).get("remote_compile_s", 0)), 1e-9) / pl.width
+                    # A first run also warms the driver, so it says little about the pace.
+                    if pl.width and rec.cached and not dict(rec.counters).get("remote_compile_s"):
+                        s = max(ran, 1e-9) / pl.width
                         with self.cv:
                             old = self.pace.get((job.g.hash, name))
                             self.pace[job.g.hash, name] = s if old is None else (old + s) / 2
