@@ -14,9 +14,10 @@ import numpy as np
 
 from .backends.base import Backend, BackendError
 from .interp import _ufunc2
-from .ir import DType, Graph, IRError, dtype_of, infer_dtype, trace, wire_name
+from .cluster import Cluster, tile_width
+from .ir import DType, Graph, IRError, ShardSpec, analyze_shards, dtype_of, infer_dtype, trace, wire_name
 from .jit import Jit
-from .router import OffLanError, Policy, Router, RoutingError, parse_via
+from .router import OffLanError, Placement, Policy, Router, RoutingError, parse_via, whole
 from .witness import Evidence, Record, Witness, _union, scrub, tips
 
 
@@ -70,6 +71,8 @@ class Runtime:
         self.jit = Jit(hot_after)
         self._log: collections.deque[dict] = collections.deque(maxlen=50)  # the latest runs, for the dashboard
         self._runs = itertools.count(1)
+        self.cluster = Cluster(self)
+        self._specs: collections.OrderedDict[tuple, ShardSpec | None] = collections.OrderedDict()
         for b in default_backends() if backends is None else backends:
             self.register(b)
 
@@ -95,7 +98,7 @@ class Runtime:
             except (BackendError, IRError) as e:
                 notes.append(f"{b.name} failed: {str(e)[:500]}")
                 if i + 1 == len(tries):
-                    raise BackendError(scrub("; ".join(notes))) from e
+                    raise BackendError(scrub("; ".join(notes)), retryable=getattr(e, "retryable", False)) from e
                 continue
             if doubt := self.jit.suspects.get((g.hash, b.name)):
                 notes.append(doubt)
@@ -131,6 +134,12 @@ class Runtime:
         inv_outs = results[K][0] if plan.invariant_placement is not None else []
         records = tuple(r[1] for r in results)
 
+        slots = [[(sh.start, so[j]) for sh, so in zip(plan.shards, shard_outs)] for j in range(len(shard_outs[0]))]
+        return self._assemble(g, spec, slots, inv_outs), records
+
+    @staticmethod
+    def _assemble(g: Graph, spec: ShardSpec, slots, inv_outs) -> list[np.ndarray]:
+        """The full outputs, from each slot's (offset, partial) pairs in axis order."""
         final: list[np.ndarray] = []
         for op, o in zip(spec.outputs, g.outputs):
             if op.kind == "const":
@@ -138,23 +147,73 @@ class Runtime:
             elif op.kind == "invariant":
                 val = inv_outs[op.inv_slot]
             elif op.kind == "slice":
-                val = np.ascontiguousarray(np.concatenate([so[op.shard_slot] for so in shard_outs], axis=op.axis))
+                val = np.ascontiguousarray(np.concatenate([x for _, x in slots[op.shard_slot]], axis=op.axis))
             elif op.kind == "reduce":
-                val = _fold_partials(op.reducer, op.dtype, [so[op.shard_slot] for so in shard_outs])
+                val = _fold_partials(op.reducer, op.dtype, [x for _, x in slots[op.shard_slot]])
             elif op.kind == "arg":
                 assert op.val_dtype is not None
                 val = _fold_arg(op.reducer, op.val_dtype,
-                                [(sh.start, so[op.shard_slot], so[op.shard_slot + 1]) for sh, so in zip(plan.shards, shard_outs)])
+                                [(at, i, v) for (at, i), (_, v) in zip(slots[op.shard_slot], slots[op.shard_slot + 1])])
             else:
                 raise AssertionError(f"unknown shard output mode {op.kind!r}")
             if val.shape != o.shape or val.dtype != o.dtype.storage:
                 raise BackendError(f"reassembled shard output has {val.dtype}{val.shape} for {o.dtype}{o.shape}")
             final.append(val)
-        return final, records
+        return final
+
+    def stepper(self, p: Policy, b: Backend | None = None) -> Callable:
+        """Runs one tile after another: on `b` alone, or placed once by the router."""
+        placed: dict[str, Placement] = {}
+
+        def step(g: Graph, xs):
+            if (pl := placed.get(g.hash)) is None:
+                pl = placed[g.hash] = Placement(whole(g), b, []) if b else self.router.place(whole(g), p)
+            return self._stage(pl, xs, p, ())
+        return step
+
+    def _spec(self, g: Graph, axis: int | None) -> ShardSpec | None:
+        key = g.hash, axis
+        if key not in self._specs:
+            self._specs[key] = analyze_shards(g, axis=axis)
+            while len(self._specs) > 64:
+                self._specs.popitem(last=False)
+        return self._specs[key]
+
+    def _run_cluster(self, g: Graph, inputs: list[np.ndarray], p: Policy, parents) -> tuple[list[np.ndarray], tuple[Record, ...]]:
+        targets = self.router.cluster_targets(p)
+        spec = self._spec(g, p.opt("axis"))
+        width = min(spec.extent, p.opt("tile") or tile_width(spec)) if spec else 0
+        if spec is None or width == spec.extent:
+            if spec is None and p.strict:
+                raise IRError("cannot spread this graph over a cluster: no independent axis of length at least 2")
+            pl = self.router.place(whole(g), replace(p, cluster=False))
+            pl.notes.insert(0, "no independent axis to spread; ran whole" if spec is None else "too little work to spread; ran whole")
+            outs, rec = self._stage(pl, inputs, p, parents)
+            return outs, (rec,)
+        with cf.ThreadPoolExecutor(1) as side:
+            inv = None
+            if spec.invariant_graph is not None:
+                pl = self.router.place(whole(spec.invariant_graph), replace(p, cluster=False))
+                inv = side.submit(self._stage, pl, [inputs[i] for i in spec.invariant_inputs], p, parents)
+            slots, lanes = self.cluster.run(spec, inputs, p, targets, width)
+            inv_outs, inv_recs = ([], ()) if inv is None else ((r := inv.result())[0], (r[1],))
+        fate = lambda x: "did no work" if not x.leases else "was lost" if x.state == "gone" else "failed and came back"  # noqa: E731
+        missed = [f"{x.target.name} {fate(x)}: {x.why}" for x in lanes if x.why and (x.leases or p.targets or x.strikes)]
+        records = []
+        for x in lanes:
+            for h, t in x.tallies.items():
+                counters = {"tiles": t.tiles, "leases": x.leases, **({"rescued": x.copies} if x.copies else {})}
+                records.append(Record.new(
+                    parents=parents, stage=h, target=x.target.name, label="+".join(t.labels), device="+".join(t.devices), precision="+".join(t.precisions),
+                    wall_s=x.busy_s, kernel_s=t.kernel_s, compile_s=t.compile_s, cached=not t.compile_s, counters=counters,
+                    notes=(*t.notes, *([] if records else missed))))
+        return self._assemble(g, spec, slots, inv_outs), (*records, *inv_recs)
 
     def run_encoded(self, g: Graph, inputs: list[np.ndarray], policy, parents=()) -> tuple[list[np.ndarray], tuple[Record, ...]]:
         """Arrays in storage form in and out."""
         p = parse_via(policy)
+        if p.cluster:
+            return self._run_cluster(g, inputs, p, parents)
         plan = self.router.route(g, p)
         if plan.shard_spec is not None:
             return self._run_sharded(g, plan, inputs, p, parents)
