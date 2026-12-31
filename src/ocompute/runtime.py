@@ -255,6 +255,13 @@ class Runtime:
             out.append({**e, "ago_s": now - t0, "ms": (now - t0) * 1e3 if e["ms"] is None else e["ms"], "stages": stages})
         return out
 
+    def checked(self, w: Witness):
+        """Note in the log what a check made after a run found."""
+        ids = {r.id for r in w.provenance}
+        for e in list(self._log):
+            if e["records"] and ids.issuperset(r.id for r in e["records"]):
+                e["trust"] = Witness(None, e["records"], w.evidence).trust
+
     def run(self, g: Graph, inputs: list[np.ndarray], policy="auto", single: bool = True, parents=(), before=((), ())) -> Witness:
         job = {"id": next(self._runs), "state": "running", "t0": time.monotonic(), "ms": None, "trust": None, "error": "", "records": ()}
         self._log.append(job)

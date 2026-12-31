@@ -20,6 +20,7 @@ import ocompute as oc
 from ocompute.backends import browser
 from ocompute.backends.base import BackendError
 from ocompute.backends.browser import BrowserRing
+from ocompute.backends.cpu import CpuBackend
 from ocompute.backends.oracle import OracleBackend
 from ocompute.interp import evaluate
 from ocompute.ir import partition
@@ -243,7 +244,7 @@ def home(tmp_path, monkeypatch):
     made = []
 
     def start():
-        made.append(Runtime([OracleBackend(), BrowserRing()]))
+        made.append(Runtime([CpuBackend(), OracleBackend(), BrowserRing()]))
         monkeypatch.setattr(oc, "runtime", lambda: made[-1])
         return made[-1], oc.browser_ring()
 
@@ -310,19 +311,22 @@ def test_the_dashboard_state(home):
     rt, _ = home()
     ring = rt.router.backends["browser-ring"]
     assert ask(ring, "/state", token="guess")[0] == 403
-    f = oc.omnijit(lambda a: a + 1, rt=rt, via="oracle")
+    f = oc.omnijit(lambda a: a + 1, rt=rt, via="cpu")
     x = np.zeros(3, np.float32)
-    f(f(x))
+    w = f(f(x))
+    assert [j["trust"] for j in rt.recent()] == ["UNVERIFIED"] * 2
+    w.verify()
+    assert [j["trust"] for j in rt.recent()] == ["AGREE", "UNVERIFIED"]  # only the run that was checked
     with pytest.raises(oc.RoutingError):
         oc.omnijit(lambda a: a + 1, rt=rt, via="(browser-ring, peers=1, strict=true)")(np.zeros(3, np.int64))
     ask(ring, "/join", {"info": {"gpu": True, "adapter": "test gpu"}})
     end = time.monotonic() + 10
     while (s := json.loads(ask(ring, "/state")[1]))["targets"][0]["available"] is None and time.monotonic() < end:
         time.sleep(0.05)
-    assert [t["name"] for t in s["targets"] if t["available"]] == ["oracle", "browser-ring"]
+    assert [t["name"] for t in s["targets"] if t["available"]] == ["cpu", "oracle", "browser-ring"]
     bad, second, first = s["jobs"]
     assert bad["state"] == "failed" and bad["error"]
-    assert first["state"] == second["state"] == "done" and first["trust"] == "UNVERIFIED"
+    assert first["state"] == second["state"] == "done" and second["trust"] == "AGREE"
     assert len(first["stages"]) == len(second["stages"]) == 1  # not the stage it was handed
     assert s["peers"][0]["adapter"] == "test gpu" and s["now"] is None and s["machines"][0]["cores"] >= 1
 
