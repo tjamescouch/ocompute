@@ -22,6 +22,7 @@ class Policy:
     targets: tuple[str, ...] = ()  # empty: automatic
     pipeline: bool = False  # split the graph stages across `targets`
     shard: bool = False  # split an independent data/reduction axis across `targets`
+    cluster: bool = False  # tiles of that axis, pulled by `targets`, or by every healthy one
     options: tuple = ()
     verify: str | None = None
     strict: bool = False  # never fall back
@@ -47,7 +48,8 @@ def _value(s: str):
 
 def parse_via(text: "str | Policy | None") -> Policy:
     """`auto` | `metal` | `browser-ring(peers=4)` | `colab(budget=2)` |
-    `(fpga, verify=metal, strict=true)` | `pipeline(metal, cpu)` | `shard(metal, cpu)`"""
+    `(fpga, verify=metal, strict=true)` | `pipeline(metal, cpu)` | `shard(metal, cpu)` |
+    `cluster` | `cluster(metal, lan-studio, tile=64)`"""
     if isinstance(text, Policy):
         return text
     s = (text or "auto").strip().removeprefix("via ").strip()
@@ -57,7 +59,7 @@ def parse_via(text: "str | Policy | None") -> Policy:
     head, parts = m[1], [p.strip() for p in (m[2] or "").split(",") if p.strip()]
     names = [p for p in parts if "=" not in p]
     opts = {k.strip(): _value(v.strip()) for k, v in (p.split("=", 1) for p in parts if "=" in p)}
-    if head and head not in ("pipeline", "shard"):
+    if head and head not in ("pipeline", "shard", "cluster"):
         if names:
             raise IRError(f"via {head}: options are key=value, got {names[0]!r}")
         names = [head]
@@ -66,7 +68,15 @@ def parse_via(text: "str | Policy | None") -> Policy:
         if len(names) != 1 or not isinstance(k, int) or isinstance(k, bool) or k < 2:
             raise IRError(f"via shard: k must be an integer >= 2 repeating one target, got {k!r}")
         names = names * k
-    if not names or (head in ("pipeline", "shard") and len(names) < 2) or (not head and len(names) != 1):
+    if head == "cluster":
+        if bad := set(opts) - {"tile", "axis", "verify", "strict", "downcast", "queue"}:
+            raise IRError(f"via cluster: no such option {', '.join(sorted(bad))}")
+        t = opts.get("tile", 1)
+        if not isinstance(t, int) or isinstance(t, bool) or t < 1:
+            raise IRError(f"via cluster: tile must be an integer >= 1, got {t!r}")
+        if len(set(names)) != len(names) or "auto" in names:
+            raise IRError("via cluster: name each target once, or none to use every healthy one")
+    elif not names or (head in ("pipeline", "shard") and len(names) < 2) or (not head and len(names) != 1):
         raise IRError(f"cannot read the via policy {text!r}")
     for flag in ("strict", "downcast"):
         if not isinstance(opts.get(flag, False), bool):
@@ -77,7 +87,7 @@ def parse_via(text: "str | Policy | None") -> Policy:
         raise IRError(f"via: weights must be even, speed, or memory, got {opts['weights']!r}")
     if "axis" in opts and (not isinstance(opts["axis"], int) or isinstance(opts["axis"], bool)):
         raise IRError(f"via: axis must be an integer, got {opts['axis']!r}")
-    p = Policy(tuple(n for n in names if n != "auto"), head == "pipeline", head == "shard",
+    p = Policy(tuple(n for n in names if n != "auto"), head == "pipeline", head == "shard", head == "cluster",
                verify=opts.pop("verify", None), strict=opts.pop("strict", False), downcast=opts.pop("downcast", False),
                budget=opts.pop("budget", None), queue_s=float(opts.pop("queue", 5.0)))
     return replace(p, options=tuple(sorted(opts.items())))
@@ -204,6 +214,18 @@ class Router:
                 raise OffLanError(f"via {name} sends data off the local network; give it a cap, as in {name}(budget=1)")
             targets.append(b)
         return targets
+
+    def cluster_targets(self, p: Policy) -> list[Backend]:
+        """Who may take tiles: those named, or every automatic target on this network."""
+        if not p.targets:
+            found = [b for b in self.backends.values() if b.auto and not b.off_lan and b.name not in p.exclude]
+            if any(b.local and "remote" in b.capabilities for b in found):
+                found = [b for b in found if b.name != "cpu"]  # workers on this machine already have its cores
+            return found
+        for name in p.targets:
+            if (b := self.backends.get(name)) and b.off_lan:
+                raise OffLanError(f"via cluster: {name} is off the local network, and a budget covers one run, not many leases; use {name}(budget=...)")
+        return self._named(p)
 
     def _route_shards(self, g: Graph, p: Policy) -> ExecutionPlan:
         targets = self._named(p)
