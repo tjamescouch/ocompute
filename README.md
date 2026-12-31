@@ -141,6 +141,21 @@ set a spending limit with the provider too. A failed teardown is reported on std
 evidence, `oc.sel.compare(source)` runs one program on every target, and `oc.sel.build_rtl(...)` hands it to
 [sel2rtl](https://github.com/tjamescouch/sel2rtl).
 
+**Video.** `python -m ocompute.video noisy.mp4 clean.mp4 --strength 6` removes noise or grain from a video file. ffmpeg decodes and
+encodes, and ocompute does the arithmetic between. It is ffmpeg's own `nlmeans` sum, and the pictures differ by at most one brightness
+level in 255. From a noisy 1080p file to a clean one, on an M3 Ultra whose GPU was also busy with something else:
+
+| | frames a second | likeness to the clean original (PSNR) |
+|---|---|---|
+| ocompute on Metal | 35 | 44.1 dB |
+| ffmpeg `nlmeans`, 4 threads | 1.6 | 42.6 dB, over fewer frames |
+| ffmpeg `hqdn3d`, a much simpler filter | 37 | 32.2 dB |
+| no filter: decode and encode only | 37 | 27.4 dB |
+
+The first frame waits about 4 s for compiling. `video.apply(fn, "in.mp4", "out.mp4")`, after `from ocompute import video`, runs any function of
+a frame's planes. Encoding and decoding stay with ffmpeg and the media hardware, which do them better.
+[benchmarks/video.py](benchmarks/video.py) repeats the measurement.
+
 **Derivatives.** `oc.derivative(fn)` differentiates programs made of `+ - * @`, integer powers, sums and slices. The result is exact
 over `GF(p)` and the integers, rounded over floats, and rounded down at each product over fixed point. Division, `exp`, `tanh`
 and the like are refused.
