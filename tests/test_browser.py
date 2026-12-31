@@ -344,3 +344,39 @@ def test_jobs_go_to_the_jobs_module(monkeypatch):
     assert got == [("POST", "/jobs/7?x=1", b"", ring.token)]  # no key, so its body was not read
     assert ask(ring, "/jobs", host="evil.example")[0] == 403 and len(got) == 1
     ring.close()
+
+
+def test_a_tab_that_cannot_link_works_alone_and_keeps_nobody_out():
+    def join(ring, links, ops):
+        return ring._api("/join", 0, {"info": {"jsOps": ops, "links": links}})[1]
+
+    ring = BrowserRing()
+    assert join(ring, False, 1e7) == {"id": 1, "peers": []}  # a console, first in
+    assert ring.meshed() == [1]
+    assert join(ring, True, 1e9) == {"id": 2, "peers": []}  # not told to call the console
+    assert ring.meshed() == [2]
+    assert join(ring, True, 1e9) == {"id": 3, "peers": [2]}
+    ring.peers[2].links, ring.peers[3].links = [3], [2]
+    assert ring.meshed() == [2, 3]
+    assert join(ring, False, 1e12) == {"id": 4, "peers": []}
+    assert ring.meshed() == [2, 3]  # more tabs before a faster one
+
+
+def test_the_ring_answers_to_the_address_a_device_reached_it_on():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        try:
+            u.connect(("192.0.2.1", 9))  # sends nothing: asks which address this machine would use
+        except OSError:
+            pytest.skip("no network")
+        ip = u.getsockname()[0]
+    ring = BrowserRing()
+    ring.serve(host="0.0.0.0")
+    port = ring.httpd.server_address[1]
+    try:
+        for host, code in ((f"{ip}:{port}", 200), (f"192.0.2.7:{port}", 404), (f"evil.example:{port}", 404)):
+            c = http.client.HTTPConnection(ip, port, timeout=5)
+            c.request("GET", "/", headers={"Host": host})
+            assert c.getresponse().status == code
+            c.close()
+    finally:
+        ring.close()
