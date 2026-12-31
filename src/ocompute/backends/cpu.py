@@ -14,7 +14,7 @@ import weakref
 
 import numpy as np
 
-from .. import swar, thermal
+from .. import memory, swar, thermal
 from ..codegen import HELD, Kernel, Program, driver, lower
 from ..interp import evaluate
 from ..ir import Graph, f16
@@ -33,15 +33,19 @@ def _reads_counter(steps, counter: int) -> bool:
     return False
 
 
-def run_program(p: Program, inputs, alloc, call) -> list:
-    """Walk a Program. `alloc(buffer, data)` makes a buffer; `call(kernel, bufs)` runs one."""
+def run_program(p: Program, inputs, alloc, call, after=None) -> list:
+    """Walk a Program. `alloc(buffer, data)` makes a buffer; `call(kernel, bufs)` runs one;
+    `after(kernel, env)` then sees every buffer that is still held."""
     env = [alloc(b, inputs[b.input] if b.input is not None else b.init) for b in p.buffers]
 
     def walk(steps):
         for s in steps:
             if isinstance(s, Kernel):
                 thermal.checkpoint()
+                memory.checkpoint()
                 env[s.write] = call(s, [env[r] for r in s.reads], env[s.write])
+                if after:
+                    after(s, env)
             else:
                 need_t = _reads_counter(s.body, s.counter)
                 for t in range(s.steps):
@@ -53,6 +57,11 @@ def run_program(p: Program, inputs, alloc, call) -> list:
 
     walk(p.steps)
     return [env[b] for b, _ in p.outputs]
+
+
+def _unfreed(g: Graph) -> int:
+    """What the interpreter holds: it frees nothing before the end of a graph or of a turn of its loop."""
+    return g.bytes + max((_unfreed(n.body) for n in g.nodes if n.body is not None), default=0)
 
 
 class _Library:
@@ -124,7 +133,8 @@ class CpuBackend(Backend):
         ends, team = np.zeros_like(ptrs), np.zeros(32, np.uint64)
         args = ptrs.ctypes.data, team.ctypes.data
         thermal.checkpoint()
-        with thermal.watch(lambda n: team.__setitem__(HELD, n)):
+        hold = lambda n: team.__setitem__(HELD, n)  # noqa: E731
+        with memory.watch(hold), thermal.watch(hold):
             self._team(fn, args, ends, wide)
         where, outs = {a: k for k, a in enumerate(ptrs.tolist())}, []
         for b, _ in p.outputs:
@@ -146,13 +156,15 @@ class CpuBackend(Backend):
         kind, *rest = art.payload
         t0 = time.perf_counter()
         if kind == "numpy":
-            outs = evaluate(rest[0], inputs)
+            with memory.admit(_unfreed(rest[0])):
+                outs = evaluate(rest[0], inputs)
             prec = rest[0].precision
         else:
             p, fn, packed, wide = rest
             if packed:
                 inputs = [swar.pack(a) for a in inputs]
-            outs = [o.reshape(s) for o, (_, s) in zip(self._run(p, fn, wide, inputs), p.outputs)]
+            with memory.admit(p.bytes):
+                outs = [o.reshape(s) for o, (_, s) in zip(self._run(p, fn, wide, inputs), p.outputs)]
             if packed:
                 outs = [swar.unpack(o) for o in outs]
             prec = "native"

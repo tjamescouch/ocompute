@@ -2,10 +2,7 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
-import subprocess
-import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -109,13 +106,6 @@ class Backend:
 _cache: tuple[float, dict] | None = None
 
 
-def _run(*cmd) -> str:
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-
-
 def host_telemetry(ttl: float = 2.0) -> dict:
     """Load, free memory, free disk and heat of this machine."""
     global _cache
@@ -126,15 +116,7 @@ def host_telemetry(ttl: float = 2.0) -> dict:
 
 
 def _measure() -> dict:
-    mem = 1 << 62
-    if sys.platform == "darwin":
-        out = _run("vm_stat")
-        page = int(m[1]) if (m := re.search(r"page size of (\d+)", out)) else 16384
-        pages = sum(int(x) for x in re.findall(r"Pages (?:free|inactive|speculative|purgeable):\s+(\d+)", out))
-        mem = pages * page or mem
-    elif os.path.exists("/proc/meminfo"):
-        with open("/proc/meminfo") as f:
-            if m := re.search(r"MemAvailable:\s+(\d+)", f.read()):
-                mem = int(m[1]) * 1024
+    from .. import memory
+
     load = os.getloadavg()[0] / (os.cpu_count() or 1) if hasattr(os, "getloadavg") else 0.0
-    return {"load": load, "mem_free": mem, "disk_free": shutil.disk_usage(os.getcwd()).free}
+    return {"load": load, "mem_free": memory.available(), "disk_free": shutil.disk_usage(os.getcwd()).free}

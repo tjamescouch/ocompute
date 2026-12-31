@@ -15,6 +15,7 @@ An omni-JIT compilation and heterogeneous dispatch library that just-in-time low
 - [data-parallel-sharding](behaviors/data-parallel-sharding.md) - Splitting a batch or associative map-reduce axis concurrently across heterogeneous targets
 - [cluster-scheduling](behaviors/cluster-scheduling.md) - Tiles pulled by machines of any speed, surviving stalls and losses
 - [browser-ring-execution](behaviors/browser-ring-execution.md) - JIT-shipping WGSL/WASM kernels across peer-to-peer browser nodes in a decentralized ring topology
+- [memory-management](behaviors/memory-management.md) - Refusing work that will not fit, and stopping work that runs away
 - [thermal-management](behaviors/thermal-management.md) - Resting warm hosts and keeping work off hot ones
 - [cross-hardware-verification](behaviors/cross-hardware-verification.md) - Auditing or dual-executing critical stages across independent backends to certify result trustworthiness
 

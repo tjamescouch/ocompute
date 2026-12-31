@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from .. import swar
+from .. import memory, swar
 from ..codegen import DIALECTS, lower
 from ..ir import Graph
 from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry
@@ -51,6 +51,11 @@ class CudaBackend(Backend):
             raise BackendError(f"cuda: NVRTC refused the kernel: {str(e)[:2000]}") from None
         return Artifact(self.name, g.hash, tier, "cuda-swar64-jit" if packed else self.label, (p, fns, packed), src, time.perf_counter() - t0)
 
+    @staticmethod
+    def _room(cp) -> int:
+        """What the device has free, with what CuPy's pool has kept for reuse."""
+        return cp.cuda.runtime.memGetInfo()[0] + cp.get_default_memory_pool().free_bytes()
+
     def execute(self, art: Artifact, inputs) -> RawResult:
         cp = self._cp()
         p, fns, packed = art.payload
@@ -67,7 +72,8 @@ class CudaBackend(Backend):
             fns[k.name]((-(-k.size // 256),), (256,), (*reads, out))
             return out
 
-        with self.lock:
+        free = getattr(getattr(cp, "cuda", None), "runtime", None)
+        with self.lock, memory.admit(p.bytes, (lambda: self._room(cp)) if free else None):
             outs = [cp.asnumpy(o).reshape(s) for o, (_, s) in zip(run_program(p, inputs, alloc, call), p.outputs)]
         dt = time.perf_counter() - t0
         return RawResult([swar.unpack(o) for o in outs] if packed else outs, dt, self.device, "native")

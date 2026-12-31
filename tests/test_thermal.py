@@ -302,6 +302,8 @@ def test_metal_looks_up_about_once_a_second(monkeypatch):
         fast = types.SimpleNamespace(metal_kernel=lambda **k: lambda **a: [np.zeros(s, d) for s, d in zip(a["output_shapes"], a["output_dtypes"])])
         array, zeros = staticmethod(np.array), staticmethod(lambda s, dtype: np.zeros(s, dtype))
         eval = staticmethod(lambda *a: evals.append(len(a)))
+        set_cache_limit = set_memory_limit = staticmethod(lambda n: 0)
+        get_active_memory = get_cache_memory = clear_cache = staticmethod(lambda: 0)
 
         @staticmethod
         def stream(_):

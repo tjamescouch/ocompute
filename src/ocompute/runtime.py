@@ -12,6 +12,7 @@ from typing import Callable, Sequence
 
 import numpy as np
 
+from . import memory
 from .backends.base import Backend, BackendError
 from .interp import _ufunc2
 from .cluster import Cluster, tile_width
@@ -91,15 +92,21 @@ class Runtime:
     def _stage(self, pl, inputs, p: Policy, parents, extra_counters: dict | None = None) -> tuple[list[np.ndarray], Record]:
         notes, g = list(pl.notes), pl.stage.graph
         tries = [pl.target, *([] if p.strict else pl.fallbacks)]
-        for i, b in enumerate(tries):
+        short, last = False, None
+        for b in tries:
             t0 = time.perf_counter()
             try:
-                art, hit = self.jit.compile(g, b)
-                raw = b.execute_with(art, inputs, p)
+                if short and b.local:
+                    continue  # it would take the same memory
+                with memory.watch():
+                    art, hit = self.jit.compile(g, b)
+                    raw = b.execute_with(art, inputs, p)
             except (BackendError, IRError) as e:
                 notes.append(f"{b.name} failed: {str(e)[:500]}")
-                if i + 1 == len(tries):
-                    raise BackendError(scrub("; ".join(notes)), retryable=getattr(e, "retryable", False)) from e
+                last = e
+                if isinstance(e, memory.MemoryShort):
+                    short = True
+                    memory.let_go(e)
                 continue
             if doubt := self.jit.suspects.get((g.hash, b.name)):
                 notes.append(doubt)
@@ -112,7 +119,8 @@ class Runtime:
                 parents=parents, stage=g.hash, target=b.name, label=raw.label or art.label, device=raw.device,
                 precision=prec, wall_s=time.perf_counter() - t0, kernel_s=raw.kernel_s, compile_s=0.0 if hit else art.compile_s,
                 cached=hit, counters=counters, notes=tuple(notes + raw.notes))
-        raise AssertionError("unreachable")
+        kind = memory.MemoryShort if short else BackendError
+        raise kind(scrub("; ".join(notes)), retryable=getattr(last, "retryable", False)) from last
 
     def _run_sharded(self, g: Graph, plan, inputs: list[np.ndarray], p: Policy, parents) -> tuple[list[np.ndarray], tuple[Record, ...]]:
         spec = plan.shard_spec
