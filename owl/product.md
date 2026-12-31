@@ -12,6 +12,7 @@ An omni-JIT compilation and heterogeneous dispatch library that just-in-time low
 ## Behaviors
 - [jit-and-dispatch](behaviors/jit-and-dispatch.md) - Tracing/lowering a program at call time, caching compiled artifacts, routing to healthy hardware, and returning a Witness
 - [data-parallel-sharding](behaviors/data-parallel-sharding.md) - Splitting a batch or associative map-reduce axis concurrently across heterogeneous targets
+- [cluster-scheduling](behaviors/cluster-scheduling.md) - Tiles pulled by machines of any speed, surviving stalls and losses
 - [browser-ring-execution](behaviors/browser-ring-execution.md) - JIT-shipping WGSL/WASM kernels across peer-to-peer browser nodes in a decentralized ring topology
 - [cross-hardware-verification](behaviors/cross-hardware-verification.md) - Auditing or dual-executing critical stages across independent backends to certify result trustworthiness
 

@@ -34,6 +34,7 @@ The function never says where it runs. `f.on(...)` does:
 | `(fpga, verify=metal)` | run on one, check on the other |
 | `pipeline(metal, cpu)` | split the graph stages across them |
 | `shard(metal, cpu)` | split a batch or map-reduce axis across them in parallel |
+| `cluster`, `cluster(metal, lan-studio)` | cut that axis into tiles that machines pull at their own pace; survives slow and lost ones |
 | `browser-ring(peers=4)` | browser tabs over WebRTC |
 | `mycloud(budget=2)` | a rented machine you registered; refused without a budget |
 
@@ -51,6 +52,7 @@ random programs over 14 carriers: `f16 f32 f64 i32 i64 u32 u64 u1`, four `GF(p)`
 | Browser ring | random programs in headless Chrome, 3 peers, WebGPU and JavaScript; a tab killed mid-job | works on one machine |
 | CUDA | the emitted CUDA C run on a CPU through a stand-in for CuPy | **never run on an NVIDIA GPU** |
 | LAN node | the worker over a local pipe; the SSH command and address rules | **never run against another machine** |
+| Cluster | worker processes on one machine: one killed mid-job, one hung, one failing, one that forgets its inputs | works on one machine; **never run across a network** |
 | Cloud | budgets, refusals, and teardown when idle, on exit, on a crash and on `kill -9`, with a local worker | **never run against a paid machine** |
 | `.sel` through [sel2metal](https://github.com/tjamescouch/sel2metal) | random real-valued programs on its CPU and df64 Metal targets | works |
 
@@ -102,8 +104,21 @@ introduces the tabs and feeds the first one; tensors between stages go from tab 
 `host="<your LAN address>"` for other machines. Browsers offer WebGPU only on localhost or https, so give
 `cert` and `key` too, or those tabs compute in JavaScript.
 
+**Cluster.** `cluster(...)` is for machines that differ in speed or may vanish. Try it with worker processes on one machine:
+
+```python
+for b in oc.local_workers(4): oc.runtime().register(b)
+w = f.on("cluster")(a, b)                # every healthy target; or name them, as in cluster(metal, local-0)
+```
+
+Each machine compiles the kernel for itself and pulls work sized to the speed it shows. Inputs that every tile needs are sent to it once.
+Work held by a machine that dies or stalls is done by another. The program alone decides where the cuts fall, so a float sum comes out
+the same to the last bit whichever machines of one kind took part. [examples/cluster.py](examples/cluster.py) kills a worker halfway to show it.
+On an M3 Ultra, 4 one-core workers drew a Mandelbrot set 2.7 times as fast as one, and 16 did it 5.3 times as fast (998 ms to 190 ms). Programs whose
+parts must exchange data as they go run whole, on one machine.
+
 **LAN.** `for n in oc.lan_nodes(): oc.runtime().register(n)` adds each machine in Command Center's registry
-as `lan-<name>`, over SSH with its pinned host keys. `ocompute` must be installed there.
+as `lan-<name>`, over SSH with its pinned host keys, and `cluster` then uses it. `ocompute` must be installed there, at this version.
 
 **Rented machines.** `oc.runtime().register(oc.CloudBackend("mycloud", ["ssh", "gpu-host", "python3 -m ocompute.worker"], rate=1.5, session_budget=5))`.
 The meter starts with the first run and stops at a budget or after five idle minutes. Pass `teardown=[...]`
@@ -142,6 +157,7 @@ Version 0.1: names may still change. See [owl/product.md](owl/product.md) for th
 - **Behaviors:**
   - [jit-and-dispatch](owl/behaviors/jit-and-dispatch.md)
   - [data-parallel-sharding](owl/behaviors/data-parallel-sharding.md)
+  - [cluster-scheduling](owl/behaviors/cluster-scheduling.md)
   - [browser-ring-execution](owl/behaviors/browser-ring-execution.md)
   - [cross-hardware-verification](owl/behaviors/cross-hardware-verification.md)
 - **Constraints:** [owl/constraints.md](owl/constraints.md)

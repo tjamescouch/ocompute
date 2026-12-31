@@ -8,17 +8,21 @@ is unpickled or evaluated as Python. Work stays on this machine's hardware.
 """
 from __future__ import annotations
 
+import collections
 import os
 import sys
 import time
+from dataclasses import asdict
 
 from . import wire
 from .backends.base import BackendError, host_telemetry
+from .cluster import digest, run_tiles
 from .ir import Graph, IRError
 from .router import Policy, RoutingError
 from .runtime import Runtime
 
-PROTOCOL = 1
+PROTOCOL = 2
+STORE_BYTES = 4 << 30
 
 
 def _local_runtime() -> Runtime:
@@ -31,13 +35,94 @@ def _local_runtime() -> Runtime:
     return Runtime([CpuBackend(), OracleBackend(), MetalBackend(), CudaBackend(), FpgaBackend("serial")])
 
 
+class Store:
+    """Tensors and graphs kept by content hash, the least recently used dropped first."""
+
+    def __init__(self, limit: int):
+        self.limit, self.used = limit, 0
+        self.items: collections.OrderedDict[str, tuple[object, int]] = collections.OrderedDict()
+        self.held: set[tuple[str, str]] = set()  # (tensor, carrier) pairs already checked
+
+    def put(self, h: str, x, size: int):
+        if h not in self.items:
+            self.items[h] = (x, size)
+            self.used += size
+        self.items.move_to_end(h)
+
+    def get(self, h: str):
+        if h not in self.items:
+            return None
+        self.items.move_to_end(h)
+        return self.items[h][0]
+
+    def trim(self):
+        while self.used > self.limit and self.items:
+            h, (_, size) = self.items.popitem(last=False)
+            self.used -= size
+            self.held = {k for k in self.held if k[0] != h}
+
+
+def _tiles(head: dict, arrays: list, rt: Runtime, store: Store) -> tuple[dict, list]:
+    """One lease: neighbouring tiles of one program."""
+    for h, text in head["graphs"].items():
+        if text is not None:
+            store.put(h, Graph.from_json(text, h), len(text))
+    sent, xs, names, missing = iter(arrays), [], [], [h for h in head["graphs"] if store.get(h) is None]
+    for i in head["inputs"]:
+        h = i.get("blob")
+        if h is None:
+            xs.append(next(sent))
+        else:
+            if i["sent"]:
+                a = next(sent)
+                if digest(a) != h:
+                    raise IRError("the tensor received is not the tensor sent: hashes differ")
+                store.put(h, a, a.nbytes)
+            if (a := store.get(h)) is None:
+                missing.append(h)
+            xs.append(a)
+        names.append(h)
+    if missing:
+        return {"ok": False, "error": "tensors or graphs are no longer here", "missing": missing}, []
+    graphs = {int(w): store.get(h) for w, h in head["widths"]}
+    widths, axes = [int(w) for w, _ in head["widths"]], [i["axis"] for i in head["inputs"]]
+    total, tile = sum(widths), int(head["tile"])
+    if not widths or tile < 1:
+        raise IRError("a lease has at least one tile, of at least one element")
+    for w, g in graphs.items():
+        if len(g.inputs) != len(xs):
+            raise IRError("the inputs do not match the graph")
+        for (d, s), a, ax, h in zip(g.inputs, xs, axes, names):
+            want = s if ax is None else (*s[:ax], total, *s[ax + 1:])
+            if a.dtype != d.storage or a.shape != want or (ax is not None and s[ax] != w):
+                raise IRError("the inputs do not match the graph")
+            if (h, d.name) not in store.held:
+                if not d.holds(a):
+                    raise IRError("an input holds a value that its carrier does not have")
+                if h is not None:
+                    store.held.add((h, d.name))
+    folds = {int(k): op for k, op in head["folds"]}
+    if any(not g.outputs[k].dtype.exact for g in graphs.values() for k in folds):
+        raise IRError("only exact carriers are combined on a worker")
+    target = head.get("target")
+    # No queueing: whether this machine is fit for work was settled when it joined.
+    step = rt.stepper(Policy((target,) if target else (), queue_s=0.0))
+    parts, tallies = run_tiles(graphs.__getitem__, axes, xs, widths, folds, step, tile)
+    store.trim()
+    return {"ok": True, "parts": [[at for at, _ in slot] for slot in parts], "tallies": {h: asdict(t) for h, t in tallies.items()}}, [x for slot in parts for _, x in slot]
+
+
 def serve(fin, fout, rt: Runtime) -> None:
+    store = Store(STORE_BYTES)
     while (msg := wire.read(fin)) is not None:
         head, arrays = msg
         try:
             if head.get("op") == "probe":
                 up = [n for n, b in rt.router.backends.items() if n != "oracle" and b.probe().available]
                 wire.write(fout, {"ok": True, "protocol": PROTOCOL, "targets": up, **host_telemetry()})
+                continue
+            if head.get("op") == "tiles":
+                wire.write(fout, *_tiles(head, arrays, rt, store))
                 continue
             g = Graph.from_json(head["graph"], head["hash"])
             want = [(d.storage, s) for d, s in g.inputs]
@@ -51,7 +136,7 @@ def serve(fin, fout, rt: Runtime) -> None:
             wire.write(fout, {"ok": True, "label": rec.label, "device": rec.device, "precision": rec.precision, "kernel_s": rec.kernel_s,
                               "compile_s": rec.compile_s, "wall_s": time.perf_counter() - t0, "counters": dict(rec.counters),
                               "notes": list(rec.notes)}, outs)
-        except (BackendError, IRError, RoutingError, KeyError, ValueError, TypeError, MemoryError) as e:
+        except (BackendError, IRError, RoutingError, KeyError, IndexError, StopIteration, AttributeError, ValueError, TypeError, MemoryError) as e:
             wire.write(fout, {"ok": False, "error": f"{type(e).__name__}: {e}"[:2000], "retryable": bool(getattr(e, "retryable", False))})
 
 
