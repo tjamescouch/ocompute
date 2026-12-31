@@ -8,7 +8,8 @@ Presents every healthy local and LAN target, however unlike, as one machine: a j
 
 ## Capabilities
 - Run a job under `via cluster` on every registered automatic target that the [fabric-router](fabric-router.md) permits; a target that is off the LAN never joins.
-- Cut a job by the program alone, so the pieces and their fold order are the same whoever is present. A small or unsplittable job runs whole on one member.
+- Cut a job by the program alone, so the pieces and their fold order are the same whoever is present. A small or unsplittable job runs whole on one member, and so does a short exact job when one member has at least 80% of the speed.
+- Pass over a member rated ten times slower at one piece than another at the whole job, and remember a program that a member cannot run.
 - Let members pull pieces as they finish, and leave the last pieces to those that will finish them soonest.
 - Move the piece of a lost member to another, and ask the lost one again after 30 seconds.
 - Rest a warm machine and give a hot one nothing until it is calm. Targets on one host share its heat.

@@ -63,6 +63,7 @@ class Toy(OracleBackend):
 @pytest.fixture(autouse=True)
 def small_pieces(monkeypatch):
     monkeypatch.setattr(cluster, "MIN_OPS", 200)
+    monkeypatch.setattr(cluster, "ALONE", 2)  # these jobs are tiny, and most tests are about sharing them
 
 
 @pytest.fixture
@@ -304,3 +305,48 @@ def test_off_lan_members_are_never_drafted(make):
 def test_policies_that_make_no_sense(via):
     with pytest.raises(IRError):
         parse_via(via)
+
+
+def test_a_hopeless_member_is_not_even_asked(make):
+    good, hopeless = Toy("good"), Toy("hopeless")
+    hopeless.ops_per_s = good.ops_per_s / 1e5
+    assert ran(product(make(good, hopeless))) == {"good"} and hopeless.runs == 0
+
+
+def test_a_hopeless_member_still_serves_when_it_is_all_there_is(make):
+    slow = Toy("slow")
+    slow.ops_per_s = 1e3
+    assert product(make(slow)).verify().trust == "AGREE"
+
+
+def test_a_refusal_is_remembered_between_runs(make):
+    good, unable = Toy("good"), Toy("unable")
+    unable.fail = BackendError("too many gates")
+    rt = make(good, unable)
+    product(rt)
+    n = unable.runs
+    product(rt)
+    assert n >= 1 and unable.runs == n
+
+
+def test_a_dominant_member_takes_a_short_exact_job_whole(make, monkeypatch):
+    monkeypatch.setattr(cluster, "ALONE", 0.8)
+    best, weak = Toy("best"), Toy("weak")
+    for t, speed in ((best, 1e12), (weak, 2e11)):
+        t.latency_s, t.ops_per_s, t.bytes_per_s = 0, speed, 1e15
+    look = best.probe
+    best.probe = lambda: (time.sleep(0.2), look())[1]  # as a GPU's first probe does
+    rt = make(best, weak)
+    for _ in range(3):
+        w = product(rt)
+        assert ran(w) == {"best"} and len(w.provenance) == 1
+    monkeypatch.setattr(cluster, "ALONE", 2)
+    assert w.value.tobytes() == product(make(weak)).value.tobytes()
+
+
+def test_reals_are_cut_the_same_even_for_one_member(make, monkeypatch):
+    monkeypatch.setattr(cluster, "ALONE", 0.8)
+    x = np.random.default_rng(0).standard_normal((40, 40)).astype(np.float32)
+    f = lambda *bs: oc.omnijit(lambda x: (x @ x).sum(1), via="cluster", rt=make(*bs))(x)
+    one, three = f(Toy("a")), f(Toy("a"), Toy("b"), Toy("c"))
+    assert len(one.provenance) == len(three.provenance) > 1 and one.value.tobytes() == three.value.tobytes()

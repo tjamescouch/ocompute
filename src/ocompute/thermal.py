@@ -44,7 +44,7 @@ def _macos() -> Reading | None:
     key = "com.apple.system.thermalpressurelevel"
     if m := re.search(rf"{re.escape(key)}\s+(\d+)", _run("notifyutil", "-g", key) or ""):
         return int(m[1]), "macOS thermal pressure"
-    # Intel Macs only: Apple silicon leaves this line out, however hot it is.
+    # For Intel Macs. An M3 Ultra printed no such line.
     if m := re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", _run("pmset", "-g", "therm") or ""):
         return (2 if int(m[1]) < 100 else 0), "macOS CPU speed limit"
     return None

@@ -12,7 +12,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 
-from .backends.base import Backend, BackendError, Telemetry
+from .backends.base import Backend, BackendError, Telemetry, math_library
 from .backends.remote import RemoteBackend
 from .ir import Graph, IRError, ShardSpec, analyze_shards
 from .router import ExecutionPlan, Placement, Policy, RoutingError, ShardSlice, TooHotError, whole
@@ -22,6 +22,8 @@ PIECES, MIN_OPS = 32, 50_000_000  # a smaller piece costs more to send than to r
 MOST_PIECES, MAX_OPS = 256, 10_000_000_000  # a longer piece is slow to yield to heat
 FRESH_S = 5.0  # how long a probe is believed
 LOST_S = 30.0  # then a lost member is asked again
+HOPELESS = 10  # a member this many times slower at one piece than another at the whole job is not used
+ALONE = 0.8  # with this share of the speed, the best member does better without help
 TICK_S = 0.05  # heat and rest change without telling anyone
 
 
@@ -42,7 +44,7 @@ def numeric_class(b: Backend) -> str:
         if b.target == "cpu" and n.get("libc"):
             return f"{n['engines']['cpu']} {n['arch']} {n['os']} {n['libc']}"
         return b.name
-    libc = " ".join(platform.libc_ver()).strip()
+    libc = math_library()
     return f"{b.label} {platform.machine()} {sys.platform} {libc}" if b.name == "cpu" and libc else b.name
 
 
@@ -79,6 +81,7 @@ class Piece(Placement):
     job: _Job = None
     width: int = 1
     barred: dict[str, str] = field(default_factory=dict)
+    prefer: str = ""  # the member to wait for, unless it is hot or lost
     returned: int = 0  # times a member handed it back to cool down
 
 
@@ -89,6 +92,7 @@ class Cluster:
         self.rt = rt
         self.cv = threading.Condition()
         self.members: dict[str, _Member] = {}
+        self.unable: dict[tuple[str, str], str] = {}  # (job, member) -> why it cannot run that program
         self.pace: dict[tuple[str, str], float] = {}  # (job, member) -> seconds per unit of width
 
     # -- one job
@@ -96,9 +100,15 @@ class Cluster:
     def run(self, g: Graph, inputs, p: Policy, parents=()):
         job = self._open(g, p)
         c = cut(g)
+        width = 1 if c is None else c[0].extent
+        alone = c is not None and all(d.exact for d in g.dtypes) and self._alone(job, width)
+        if alone:
+            c = None  # reals are always cut, so that their bits do not hang on who is here
         if c is None:
             job.waiting = 1
-            outs, rec = self.rt._stage(self._piece(job, g), inputs, p, parents)
+            pl = self._piece(job, g, width)
+            pl.prefer = alone or ""
+            outs, rec = self.rt._stage(pl, inputs, p, parents)
             return outs, (rec,)
         spec, cuts = c
         shards = [ShardSlice(a, z, self._piece(job, spec.graph_for(z - a), z - a)) for a, z in cuts]
@@ -110,6 +120,11 @@ class Cluster:
     def _piece(job, g, width=1) -> Piece:
         return Piece(whole(g), None, [], list(job.notes), job, width)
 
+    def _cannot(self, g: Graph, b: Backend) -> str | None:
+        with self.cv:
+            m = self.members.get(b.name)
+            return self.unable.get((g.hash, b.name)) if m and m.b is b else None
+
     def _open(self, g: Graph, p: Policy) -> _Job:
         r = self.rt.router
         spare = {p.verify and p.verify.partition("(")[0].strip()} | set(p.exclude)  # a referee may not run what it judges
@@ -117,7 +132,7 @@ class Cluster:
         for n, b in list(r.backends.items()):
             if n in spare:
                 why[n] = "kept out, as the referee or by the policy"
-            elif b.auto and not b.off_lan and (no := r.forbids(b, g, p)):
+            elif b.auto and not b.off_lan and (no := r.forbids(b, g, p) or self._cannot(g, b)):
                 why[n] = no
         with self.cv:
             pool = [n for n, b in r.backends.items() if b.auto and not b.off_lan and n not in why]
@@ -181,6 +196,23 @@ class Cluster:
         s = self.pace.get((job.g.hash, m.b.name)) if pl.width else None
         return (s * pl.width, True) if s else (m.b.estimate(pl.stage.graph), False)
 
+    def _alone(self, job: _Job, extent: int) -> str | None:
+        """The fastest member, if the others would only get in its way."""
+        with self.cv:
+            # The first probe of a GPU loads its driver. Without it, a quick weak member would take the whole job.
+            best = min((self.members[n] for n in job.pool), key=lambda m: m.b.estimate(job.g), default=None)
+            self.cv.wait_for(lambda: best is None or best.tel or not best.asking, 2.0)
+            up = [n for n in job.pool if (m := self.members[n]).lost_until <= time.monotonic()
+                  and (m.tel is None or m.tel.available) and not self._governor(m).hot]
+            # Measured against measured or rated against rated: the two do not compare.
+            took = [self.pace.get((job.g.hash, n), 0) * extent for n in up]
+            if not all(took):
+                took = [self.members[n].b.estimate(job.g) for n in up]
+            speed = [1 / max(t, 1e-12) for t in took]
+        if not speed or max(speed) < ALONE * sum(speed) or max(speed) < 1.0:  # a job of over a second stays cut, to yield to heat
+            return None
+        return up[speed.index(max(speed))]
+
     def _pick(self, pl: Piece, p: Policy) -> _Member:
         job, g, r = pl.job, pl.stage.graph, self.rt.router
         with self.cv:
@@ -207,7 +239,7 @@ class Cluster:
                         raise TooHotError(f"every member of the cluster stayed too hot for {limit:g} s: {', '.join(gov)}")
                 else:
                     job.hot_since = None
-                if m := self._choose(job, pl, ready):
+                if m := self._choose(job, pl, ready, up):
                     m.idle = False
                     job.waiting -= 1
                     return m
@@ -215,8 +247,13 @@ class Cluster:
                 resting = len(ready) < len(well) or len(well) < len(up) or any(self.members[n].lost_until > now for n in job.pool)
                 self.cv.wait(TICK_S if resting else FRESH_S)
 
-    def _choose(self, job: _Job, pl: Piece, ready: list[_Member]) -> _Member | None:
+    def _choose(self, job: _Job, pl: Piece, ready: list[_Member], up: list[_Member]) -> _Member | None:
+        if mine := [m for m in ready if m.b.name == pl.prefer]:
+            return mine[0] if mine[0].idle else None
         t = {m.b.name: self._expect(job, pl, m) for m in ready}
+        # Not worth even a first try: finding out may itself take long, as compiling for an FPGA does.
+        whole_job = min((m.b.estimate(job.g) for m in up if not self._governor(m).hot), default=float("inf"))
+        ready = [m for m in ready if t[m.b.name][1] or t[m.b.name][0] <= HOPELESS * whole_job]
         for m in sorted((m for m in ready if m.idle), key=lambda m: t[m.b.name][0]):
             mine, measured = t[m.b.name]
             rest = [s for n, (s, known) in t.items() if known and n != m.b.name]
@@ -259,6 +296,9 @@ class Cluster:
                         elif name in job.pool:  # it cannot run this program, but may run others
                             job.pool = [n for n in job.pool if n != name]
                             job.why[name] = said
+                            self.unable[job.g.hash, name] = said
+                            while len(self.unable) > 4096:
+                                self.unable.pop(next(iter(self.unable)))
                 finally:
                     with self.cv:
                         m.idle = True

@@ -14,7 +14,7 @@ import sys
 import time
 
 from . import thermal, wire
-from .backends.base import PROTOCOL, BackendError, host_telemetry
+from .backends.base import PROTOCOL, BackendError, host_telemetry, math_library
 from .ir import Graph, IRError
 from .router import Policy, RoutingError
 from .runtime import Runtime
@@ -36,7 +36,7 @@ def _local_runtime() -> Runtime:
 def _numeric(rt: Runtime) -> dict:
     """What decides how reals round here: two workers that agree on this for a
     target can be expected to agree on its last bits."""
-    return {"arch": platform.machine(), "os": sys.platform, "libc": " ".join(platform.libc_ver()).strip(),
+    return {"arch": platform.machine(), "os": sys.platform, "libc": math_library(),
             "engines": {n: b.label for n, b in rt.router.backends.items() if n != "oracle"}}
 
 
