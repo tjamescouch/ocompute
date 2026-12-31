@@ -76,8 +76,11 @@ class Program:
 # `Team` lets threads that all run the same `run` share each kernel. Whoever arrives takes the
 # next chunk of the current phase; one that comes late finds the past phases done and skips
 # them. No thread is ever waited for unless it holds a chunk, so the caller alone can finish.
+# The host may set `held` while they run: 1 makes every thread sleep before its next chunk or
+# 256 turns, 0 lets them go on, and 2 makes them all leave with the work unfinished.
 _C_RUNTIME = """
 int sched_yield(void);
+int usleep(unsigned int);
 typedef union { float f; int i; } oc_bits;
 static inline float oc_expf(float x) {
   x = x > 89.0f ? 89.0f : x;
@@ -104,11 +107,18 @@ static inline float oc_logf(float x) {
   r = x < 0.0f ? NAN : r;
   return x < INFINITY ? r : x;
 }
-typedef struct { _Atomic ulong now; char apart[120]; _Atomic long done; } Team;  // now: phase << 32 | next chunk
+typedef struct { _Atomic ulong now; char apart[120]; _Atomic long done; char rest[56]; _Atomic long held; } Team;  // now: phase << 32 | next chunk
+static inline int oc_quit(Team* t) {
+  long h;
+  while ((h = atomic_load_explicit(&t->held, memory_order_relaxed)) == 1) usleep(5000);
+  return h == 2;
+}
 static inline long oc_take(Team* t, ulong phase, long chunks) {
   ulong x = atomic_load_explicit(&t->now, memory_order_acquire);
-  while (x >> 32 == phase && (long)(x & 0xffffffffu) < chunks)
+  while (x >> 32 == phase && (long)(x & 0xffffffffu) < chunks) {
+    if (oc_quit(t)) return -1;
     if (atomic_compare_exchange_weak_explicit(&t->now, &x, x + 1, memory_order_acq_rel, memory_order_acquire)) return (long)(x & 0xffffffffu);
+  }
   return -1;
 }
 static inline void oc_gave(Team* t, ulong phase, long chunks) {
@@ -116,9 +126,14 @@ static inline void oc_gave(Team* t, ulong phase, long chunks) {
   atomic_store_explicit(&t->done, 0, memory_order_relaxed);
   atomic_store_explicit(&t->now, (phase + 1) << 32, memory_order_release);
 }
-static inline void oc_join(Team* t, ulong phase) {
-  for (int k = 0; atomic_load_explicit(&t->now, memory_order_acquire) >> 32 == phase; ++k)
-    if (k > 4000) sched_yield();
+static inline int oc_join(Team* t, ulong phase) {
+  for (int k = 0; atomic_load_explicit(&t->now, memory_order_acquire) >> 32 == phase; ++k) {
+    long h = atomic_load_explicit(&t->held, memory_order_relaxed);
+    if (h == 2) return 1;
+    if (h) usleep(5000);
+    else if (k > 4000) sched_yield();
+  }
+  return atomic_load_explicit(&t->held, memory_order_relaxed) == 2;
 }
 """
 
@@ -1085,6 +1100,7 @@ def lower(g: Graph, dialect: str) -> Program:
     return Program(D.name, D.header + D.helpers(), buffers, lw.steps, [(b, o.shape) for b, o in zip(outs, g.outputs)])
 
 
+HELD = 24  # where `held` is in a Team, in words of 8 bytes
 GRAIN = 1 << 14  # fewer elements than this are not worth a second thread
 BLOCK = 256  # elements that take all their turns of a loop together, so that they stay in the cache
 
@@ -1101,7 +1117,7 @@ def driver(p: Program, workers: int) -> tuple[str, bool]:
     def share(chunks: int, body: str):
         nonlocal wide
         wide |= chunks > 1
-        lines.append(f"for (long c; (c = oc_take(team, phase, {chunks})) >= 0; oc_gave(team, phase, {chunks})) {{ {body} }}\noc_join(team, phase++);")
+        lines.append(f"for (long c; (c = oc_take(team, phase, {chunks})) >= 0; oc_gave(team, phase, {chunks})) {{ {body} }}\nif (oc_join(team, phase++)) return;")
 
     def swap(env: str, pairs) -> str:
         return " ".join(f"{{ void* x = {env}[{a}]; {env}[{a}] = {env}[{b}]; {env}[{b}] = x; }}" for a, b in pairs)
@@ -1133,10 +1149,11 @@ def driver(p: Program, workers: int) -> tuple[str, bool]:
                 still = ""
                 if not any(s.counter in k.reads for k in s.body):  # a block that a turn leaves as it was has settled
                     still = "if (" + " && ".join(f"!memcmp((char*)F[{a}] + lo * {z}, (char*)F[{b}] + lo * {z}, (hi - lo) * {z})"
-                                                 for a, b in s.swaps for z in [p.buffers[a].dtype.storage.itemsize]) + ") break;"
+                                                 for a, b in s.swaps for z in [p.buffers[a].dtype.storage.itemsize]) + ") { go = 0; break; }"
                 share(chunks, f"for (long b = {n} * c / {chunks}; b < {n} * (c + 1) / {chunks}; ++b) {{\n"
                               f"  long lo = b * {g}, hi = lo + {g} < {size} ? lo + {g} : {size}; void* F[{len(p.buffers)}]; int {t}; memcpy(F, E, sizeof F); F[{s.counter}] = &{t};\n"
-                              f"  for ({t} = 0; {t} < {s.steps}; ++{t}) {{ {' '.join(call(k, 'F', 'lo', 'hi') for k in s.body)} {still} {swap('F', s.swaps)} }} }}")
+                              f"  for (long from = 0, go = 1; go && from < {s.steps} && !oc_quit(team); from += 256)\n"
+                              f"  for ({t} = from; {t} < {s.steps} && {t} - from < 256; ++{t}) {{ {' '.join(call(k, 'F', 'lo', 'hi') for k in s.body)} {still} {swap('F', s.swaps)} }} }}")
                 if s.steps % 2:
                     lines.append(swap("E", s.swaps))
             else:

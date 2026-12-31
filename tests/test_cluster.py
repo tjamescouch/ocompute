@@ -357,10 +357,9 @@ def test_a_worker_killed_mid_job_costs_nothing_but_time(two):
     assert rt.run_encoded(g, [x], "cluster(local-0, tile=2)")[0][0].tobytes() == want.tobytes()  # it is started again
 
 
-def test_an_old_worker_is_named_as_such(two):
+def test_an_old_worker_is_named_as_such(two, monkeypatch):
     rt, a, b = two
-    a.probe()
-    a.protocol = 1
+    monkeypatch.setattr("ocompute.backends.remote.PROTOCOL", 99)
     with pytest.raises(BackendError, match="update ocompute"):
         rt.run_encoded(GF, operands(), "cluster(local-0, tile=4)")
 

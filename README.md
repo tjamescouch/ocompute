@@ -99,6 +99,14 @@ rounding alone could tip a result either way (a comparison at a tie, say) the ch
 - A real cast to an integer or fixed-point carrier goes to the nearest value that fits, and NaN goes to 0. Integer casts wrap.
 - WebGPU lets a browser assume that NaN and infinity never happen. Tests, `min`, `max` and casts here look at the bits instead, but arithmetic is up to the browser.
 
+**Heat.** Each host reports calm, warm or hot, without admin rights: macOS thermal pressure, Linux sensors and throttle counters, `nvidia-smi`. A warm
+host rests between cluster tiles for as long as it worked. A hot one gets no new work until it is calm, and long loops pause between kernels. If every host stays hot for
+`heat_wait` seconds (600) the job fails instead of running anyway. A single kernel is never interrupted, and a host with no readings is not managed.
+Tested with faked readings only.
+
+**Jobs.** `python3 -m ocompute.mcp` lets an MCP client such as Claude submit jobs: a graph, or an expression like `(a @ b + a).sum(0)` that is parsed
+and never evaluated as Python. `ocompute.jobs.handle` is the same queue for an HTTP server to mount at `/jobs`, behind a bearer key. Jobs live in memory, so a restart loses them.
+
 **Browser ring.** `print(oc.browser_ring())`, then open that address in a few tabs. The local server only
 introduces the tabs and feeds the first one; tensors between stages go from tab to tab. Pass
 `host="0.0.0.0"` for other machines. Browsers offer WebGPU only on localhost or https, so give
@@ -165,12 +173,14 @@ Version 0.1: names may still change. See [owl/product.md](owl/product.md) for th
   - [omni-jit](owl/components/omni-jit.md) — Tiered multi-target JIT compiler (Metal, CUDA, two-tier FPGA overlay, WGSL, CPU SWAR)
   - [fabric-router](owl/components/fabric-router.md) — Capability-, thermal-, and cost-aware heterogeneous scheduler
   - [backends](owl/components/backends.md) — Uniform execution contract across LAN nodes, FPGAs, cloud burst runtimes, and WebRTC browser rings
+  - [jobs](owl/components/jobs.md) — Job queue, HTTP handler and MCP server
   - [witness-monad](owl/components/witness-monad.md) — Composable monadic Witness wrapper for `sel` integration
 - **Behaviors:**
   - [jit-and-dispatch](owl/behaviors/jit-and-dispatch.md)
   - [data-parallel-sharding](owl/behaviors/data-parallel-sharding.md)
   - [cluster-scheduling](owl/behaviors/cluster-scheduling.md)
   - [browser-ring-execution](owl/behaviors/browser-ring-execution.md)
+  - [thermal-management](owl/behaviors/thermal-management.md)
   - [cross-hardware-verification](owl/behaviors/cross-hardware-verification.md)
 - **Constraints:** [owl/constraints.md](owl/constraints.md)
 
