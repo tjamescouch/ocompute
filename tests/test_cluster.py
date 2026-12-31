@@ -39,7 +39,7 @@ def toys():
 def two():
     """Two real worker processes."""
     rt = runtime(*oc.local_workers(2, threads=2))
-    rt.router.limits = Limits(max_load=1e9)  # a busy test machine must not change what is tested
+    rt.router.limits = Limits(max_load=1e9, min_free_mem=0, min_free_disk=0)  # a busy or small test machine must not change what is tested
     yield rt, *rt.router.backends.values()
     rt.close()
 
@@ -357,7 +357,8 @@ def test_a_hung_worker_holds_up_neither_its_job_nor_the_next(two, monkeypatch):
         for via in ("local-1", "auto", "cluster(tile=2)"):
             t0 = time.monotonic()
             w = f.on(via)(x)
-            assert time.monotonic() - t0 < 2.5 and "local-0" not in {r.target for r in w.provenance}, via
+            took = time.monotonic() - t0
+            assert took < 2.5 and "local-0" not in {r.target for r in w.provenance}, (via, took, w.notes)
         end = time.monotonic() + 15
         while hung.poll() is None and time.monotonic() < end:
             time.sleep(0.05)
