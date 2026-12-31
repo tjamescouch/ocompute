@@ -110,7 +110,8 @@ and never evaluated as Python. `ocompute.jobs.handle` is the same queue for an H
 **Browser ring.** `print(oc.browser_ring())`, then open that address in a few tabs. The local server only
 introduces the tabs and feeds the first one; tensors between stages go from tab to tab. Pass
 `host="0.0.0.0"` for other machines. Browsers offer WebGPU only on localhost or https, so give
-`cert` and `key` too, or those tabs compute in JavaScript.
+`cert` and `key` too, or those tabs compute in JavaScript. A device that cannot look up this machine's name can use
+its IP address instead. A browser without WebRTC, such as a PS5's, takes whole jobs when no better tab is open.
 
 **The address never moves.** It is always port 7117 with this machine's own room key, kept in `~/.config/ocompute/room`,
 so it can be bookmarked. If the port is taken, starting fails with an error instead of picking another. No page is
