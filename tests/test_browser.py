@@ -269,7 +269,9 @@ def test_pages_are_never_stale(monkeypatch, tmp_path):
     def page(ring, path="/"):
         _, body, h = ask(ring, path)
         assert h["Cache-Control"] == "no-store"
-        return re.findall(rb"[\w.]+\?v=(\w+)", body)
+        used = re.findall(rb'(?:src|href)="([\w.]+\.(?:js|css))(?:\?v=(\w+))?"', body)
+        assert len(used) == 3 and all(tag for _, tag in used), used
+        return [tag for _, tag in used]
 
     shutil.copytree(browser.WEB, tmp_path / "web")
     monkeypatch.setattr(browser, "WEB", tmp_path / "web")
