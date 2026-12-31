@@ -405,6 +405,13 @@ def measure(fn, args, budget):
     return out, dict(first_ms=first * 1e3, median_ms=statistics.median(ts) * 1e3, min_ms=min(ts) * 1e3, max_ms=max(ts) * 1e3, runs=len(ts))
 
 
+def limit(n):  # every implementation gets the same number of CPU threads
+    os.cpu_count = lambda: n  # what ocompute sizes its pool by
+    if "torch" in sys.argv[sys.argv.index("--child") + 1]:
+        import torch
+        torch.set_num_threads(n)
+
+
 def child(impl, problems, refs, budget):
     fns, res = None, {}
     try:
@@ -448,19 +455,22 @@ def versions():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ocompute"); ap.add_argument("--out", default="results.json"); ap.add_argument("--only"); ap.add_argument("--problems")
-    ap.add_argument("--budget", type=float, default=1.0); ap.add_argument("--timeout", type=float, default=240); ap.add_argument("--child"); ap.add_argument("--refs")
+    ap.add_argument("--budget", type=float, default=1.0); ap.add_argument("--timeout", type=float, default=240); ap.add_argument("--threads", type=int, default=0, help="CPU threads for each implementation (default: all)"); ap.add_argument("--child"); ap.add_argument("--refs")
     a = ap.parse_args()
     probs = a.problems.split(",") if a.problems else list(PROBLEMS)
     if a.child:
+        if a.threads: limit(a.threads)
         return child(a.child, probs, a.refs, a.budget)
     env = {**os.environ, "PYTHONPATH": os.path.abspath(a.ocompute) if a.ocompute else os.environ.get("PYTHONPATH", "")}
+    if a.threads:  # NPROC is what XLA reads
+        env.update({k: str(a.threads) for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NPROC", "OCB_THREADS")})
     refs = tempfile.mkdtemp()
     ref = impl_numpy()
     for p in probs:
         np.save(os.path.join(refs, p + ".npy"), ref[p](*data(p)))
-    out = {"host": {"platform": platform.platform(), "machine": platform.machine(), "cores": os.cpu_count(), "python": platform.python_version(), "load_before": os.getloadavg(), "versions": versions()}, "results": {}}
+    out = {"host": {"platform": platform.platform(), "machine": platform.machine(), "cores": os.cpu_count(), "threads": a.threads or os.cpu_count(), "python": platform.python_version(), "load_before": os.getloadavg(), "versions": versions()}, "results": {}}
     for i in a.only.split(",") if a.only else IMPLS:
-        r = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--child", i, "--refs", refs, "--problems", ",".join(probs), "--budget", str(a.budget)],
+        r = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--child", i, "--refs", refs, "--problems", ",".join(probs), "--budget", str(a.budget), "--threads", str(a.threads)],
                              env=env, stdout=subprocess.PIPE, text=True, start_new_session=True)
         try:
             txt = r.communicate(timeout=a.timeout)[0]

@@ -1,15 +1,23 @@
 // Hand-written C++ baselines. Linux: OpenMP. macOS: Grand Central Dispatch.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 #ifdef __APPLE__
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
-template <class F> void par(long n, F f) {
-  dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &f, [](void *c, size_t i) { (*(F *)c)((long)i); });
+template <class F> void par(long n, F f) {  // OCB_THREADS workers take chunks in turn
+  static const long T = [] { const char *e = std::getenv("OCB_THREADS"); return e && std::atol(e) > 0 ? std::atol(e) : (long)std::thread::hardware_concurrency(); }();
+  struct Job { F &f; long n; std::atomic<long> next; } job{f, n, {0}};
+  dispatch_apply_f(std::min(T, n), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job, [](void *c, size_t) {
+    Job &j = *(Job *)c;
+    for (long i; (i = j.next.fetch_add(1)) < j.n;) j.f(i);
+  });
 }
 #else
 static void vvlogf(float *y, const float *x, const int *n) { for (int i = 0; i < *n; i++) y[i] = std::log(x[i]); }
