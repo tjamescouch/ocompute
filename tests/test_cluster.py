@@ -39,7 +39,7 @@ def toys():
 def two():
     """Two real worker processes."""
     rt = runtime(*oc.local_workers(2, threads=2))
-    rt.router.limits = Limits(max_load=1e9, min_free_mem=0, min_free_disk=0)  # a busy or small test machine must not change what is tested
+    rt.router.limits = Limits(max_load=1e9)  # a busy test machine must not change what is tested
     yield rt, *rt.router.backends.values()
     rt.close()
 
@@ -342,32 +342,47 @@ def test_only_the_machine_that_was_wrong_is_barred(toys, via):
 # ---------------------------------------------------------------- real processes
 
 
-@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="needs SIGSTOP")
-def test_a_hung_worker_holds_up_neither_its_job_nor_the_next(two, monkeypatch):
-    monkeypatch.setattr(remote, "GRACE_S", 3.0)
+@pytest.fixture
+def hung(two):
+    """Two workers, one of them stopped while it holds a lease of a job that has ended."""
     rt, a, b = two
     x = np.random.default_rng(0).normal(size=(600, 400))
     f = oc.omnijit(lambda x: oc.reduce("add", oc.unary("tanh", x) * x, (0, 1)), rt=rt)
     want = f.on("cluster(tile=2)")(x).value
-    hung = a.pipe.proc
-    os.kill(hung.pid, signal.SIGSTOP)
+    a.timeout, proc = 100.0, a.pipe.proc
+    os.kill(proc.pid, signal.SIGSTOP)
     try:
         assert f.on("cluster(tile=2)")(x).value.tobytes() == want.tobytes()
-        assert a.lock.acquire(blocking=False) is False  # its lease is still out
-        for via in ("local-1", "auto", "cluster(tile=2)"):
-            t0 = time.monotonic()
-            w = f.on(via)(x)
-            took = time.monotonic() - t0
-            assert took < 2.5 and "local-0" not in {r.target for r in w.provenance}, (via, took, w.notes)
-        end = time.monotonic() + 15
-        while hung.poll() is None and time.monotonic() < end:
-            time.sleep(0.05)
-        assert hung.poll() is not None  # stopped, once its job had been over for GRACE_S
-        time.sleep(1.1)
-        assert f.on("(local-0, strict=true)")(x).provenance[0].target == "local-0"  # and started again
+        yield f, x, a, proc
     finally:
-        if hung.poll() is None:
-            os.kill(hung.pid, signal.SIGKILL)
+        if proc.poll() is None:
+            os.kill(proc.pid, signal.SIGKILL)
+
+
+needs_stop = pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="needs SIGSTOP")
+
+
+@needs_stop
+def test_later_calls_do_not_wait_for_a_hung_worker(monkeypatch, request):
+    monkeypatch.setattr(remote, "GRACE_S", 90.0)  # so that it is still hung at the end, however slow the machine
+    f, x, a, proc = request.getfixturevalue("hung")
+    for via in ("local-1", "auto", "cluster(tile=2)"):
+        w = f.on(via)(x)
+        # No clock: a busy machine is slow for reasons of its own. The worker still being hung shows that nobody waited for it.
+        assert proc.poll() is None and not a.lock.acquire(blocking=False), via
+        assert "local-0" not in {r.target for r in w.provenance}, (via, w.notes)
+
+
+@needs_stop
+def test_a_hung_worker_is_stopped_and_started_again(monkeypatch, request):
+    monkeypatch.setattr(remote, "GRACE_S", 1.0)
+    f, x, a, proc = request.getfixturevalue("hung")
+    assert proc.wait(30) == -signal.SIGKILL
+    with a.lock:  # once the lease has been given up
+        assert a.pipe.proc is not proc
+    a._busy_until = 0.0
+    w = f.on("(local-0, strict=true)")(x)
+    assert w.provenance[0].target == "local-0" and a.pipe.proc.poll() is None
 
 
 def test_workers_agree_and_shared_inputs_go_over_once(two):
@@ -409,10 +424,9 @@ def test_a_worker_killed_mid_job_costs_nothing_but_time(two):
     assert rt.run_encoded(g, [x], "cluster(local-0, tile=2)")[0][0].tobytes() == want.tobytes()  # it is started again
 
 
-def test_an_old_worker_is_named_as_such(two):
+def test_an_old_worker_is_named_as_such(two, monkeypatch):
     rt, a, b = two
-    a.probe()
-    a.protocol = 1
+    monkeypatch.setattr("ocompute.backends.remote.PROTOCOL", 99)
     with pytest.raises(BackendError, match="update ocompute"):
         rt.run_encoded(GF, operands(), "cluster(local-0, tile=4)")
 

@@ -10,6 +10,8 @@ const peers = new Map(); // id -> { pc, data, ctl, last, parts, want, got, queue
 const kept = new Map(); // `${job}:${stage}` -> frame: this peer's checkpoints
 let me = 0, info = {}, cadence = 1, task = null, status = null;
 
+const LINKS = typeof RTCPeerConnection === 'function'; // game consoles' browsers have none
+
 const $ = ui.$;
 const events = [];
 const log = (s) => { events.unshift(`${new Date().toLocaleTimeString()} ${s}`); events.length = Math.min(events.length, 100); $('log').textContent = events.join('\n'); };
@@ -31,6 +33,7 @@ function show() {
   if (ended || !me) return;
   const near = [...peers.keys()].filter(up), all = [me, ...near].sort((a, b) => a - b), n = all.length;
   if (doing) say('busy', 'Running', `Running stage ${doing.stage + 1} of ${doing.stages}`, `Job ${doing.job}. Keep this tab open until it finishes.`);
+  else if (!LINKS) say('good', 'Ready', 'Ready for work', 'This browser has no WebRTC, so it cannot share a job with other tabs. It takes whole jobs, when no faster tab is open.');
   else if (n === 1) say('good', 'Ready', 'Ready for work', 'This is the only tab in the ring. It works alone, or open the same address in more tabs to share the load.');
   else say('good', 'Ready', 'Ready for work', 'Keep this tab open to lend this device to the ring. Close it to leave.');
   ui.ring($('ring'), all.map((id) => ({ id, me: id === me, busy: id === me && !!doing, title: id === me ? `Tab ${id}, this one` : `Tab ${id}` })), near.map((id) => [me, id]));
@@ -299,7 +302,7 @@ function settle(head, arrays) {
 // ---- life
 
 async function main() {
-  info = (await startWorker()).info;
+  info = { ...(await startWorker()).info, links: LINKS };
   introduce();
   let r;
   try { r = await post('join', { info }); } catch { return reconnect(); }

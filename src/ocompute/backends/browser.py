@@ -207,9 +207,14 @@ class BrowserRing(Backend):
                 self.end_headers()
                 self.wfile.write(body)
 
+            def right_host(self):
+                """One of this server's names, or the very address this connection came in on: DNS rebinding needs a name."""
+                ip, port = self.connection.getsockname()[:2]
+                return self.headers.get("Host") in ring.hosts | {f"{ip}:{port}"}
+
             def allowed(self):
                 """Right host (against DNS rebinding) and right room."""
-                return self.headers.get("Host") in ring.hosts and hmac.compare_digest(self.headers.get("X-Ring-Token", "").encode(), ring.token.encode())
+                return self.right_host() and hmac.compare_digest(self.headers.get("X-Ring-Token", "").encode(), ring.token.encode())
 
             def query(self):
                 u = urllib.parse.urlsplit(self.path)
@@ -224,7 +229,7 @@ class BrowserRing(Backend):
                 if path != "/jobs" and not path.startswith("/jobs/"):
                     return False
                 size, self.close_connection = int(self.headers.get("Content-Length") or 0), True
-                if self.headers.get("Host") not in ring.hosts:
+                if not self.right_host():
                     self.reply(403)
                     return True
                 try:
@@ -253,7 +258,7 @@ class BrowserRing(Backend):
                 path, q = self.query()
                 if self.jobs_api(path):
                     return
-                if path in FILES and self.headers.get("Host") in ring.hosts:
+                if path in FILES and self.right_host():
                     body, name, kind = ring.pages[path]
                     return self.reply(200, body, kind, WORKER_CSP if name == "worker.js" else PAGE_CSP)
                 if path == "/state":
@@ -295,8 +300,9 @@ class BrowserRing(Backend):
                 if len(self.live()) >= 64:
                     return 503, {}
                 me, self.next_peer = self.next_peer, self.next_peer + 1
-                others = self.live()
-                self.peers[me] = _Peer(m["info"] if isinstance(m["info"], dict) else {})
+                info = m["info"] if isinstance(m["info"], dict) else {}
+                others = [i for i in self.live() if self.peers[i].info.get("links", True)] if info.get("links", True) else []
+                self.peers[me] = _Peer(info)
                 self.cv.notify_all()
                 return 200, {"id": me, "peers": others}
             p = self.peers.get(me)
@@ -372,13 +378,24 @@ class BrowserRing(Backend):
         return sorted(self.peers)
 
     def meshed(self) -> list[int]:
-        """Live peers that the first peer, and each other, can reach."""
-        ids = self.live()
-        ring: list[int] = []
-        for i in ids:
-            if all(j in self.peers[i].links and i in self.peers[j].links for j in ring):
-                ring.append(i)
-        return ring
+        """The most live peers that can all reach each other; of equals, the fastest, then the first.
+
+        A browser without WebRTC, such as a game console's, links to nobody. It
+        works alone, and must not keep the others out by having come first.
+        """
+        ids, best = self.live(), []
+
+        def worth(ring):
+            return len(ring), sum(self.peers[i].rate for i in ring)
+
+        for first in ids:
+            ring = [first]
+            for i in ids:
+                if i != first and all(j in self.peers[i].links and i in self.peers[j].links for j in ring):
+                    ring.append(i)
+            if not best or worth(ring) > worth(best):
+                best = ring
+        return sorted(best)
 
     def wait_for(self, n: int, timeout: float = 30.0) -> list[int]:
         with self.cv:

@@ -13,6 +13,12 @@ class RoutingError(RuntimeError):
     """No target may run this under the policy. Says what each one lacked."""
 
 
+class TooHotError(RoutingError):
+    """Every machine that could run this is too hot, and stayed so."""
+
+    retryable = True
+
+
 class OffLanError(RoutingError):
     """The policy would send data off the local network without permission."""
 
@@ -69,7 +75,7 @@ def parse_via(text: "str | Policy | None") -> Policy:
             raise IRError(f"via shard: k must be an integer >= 2 repeating one target, got {k!r}")
         names = names * k
     if head == "cluster":
-        if bad := set(opts) - {"tile", "axis", "verify", "strict", "downcast", "queue"}:
+        if bad := set(opts) - {"tile", "axis", "verify", "strict", "downcast", "queue", "heat_wait"}:
             raise IRError(f"via cluster: no such option {', '.join(sorted(bad))}")
         t = opts.get("tile", 1)
         if not isinstance(t, int) or isinstance(t, bool) or t < 1:
@@ -87,6 +93,8 @@ def parse_via(text: "str | Policy | None") -> Policy:
         raise IRError(f"via: weights must be even, speed, or memory, got {opts['weights']!r}")
     if "axis" in opts and (not isinstance(opts["axis"], int) or isinstance(opts["axis"], bool)):
         raise IRError(f"via: axis must be an integer, got {opts['axis']!r}")
+    if isinstance(h := opts.get("heat_wait", 0), bool) or not isinstance(h, (int, float)) or not h >= 0:
+        raise IRError(f"via: heat_wait is a number of seconds, got {h!r}")
     p = Policy(tuple(n for n in names if n != "auto"), head == "pipeline", head == "shard", head == "cluster",
                verify=opts.pop("verify", None), strict=opts.pop("strict", False), downcast=opts.pop("downcast", False),
                budget=opts.pop("budget", None), queue_s=float(opts.pop("queue", 5.0)))
@@ -134,7 +142,7 @@ class Router:
         if t.busy:
             return t.busy
         if t.throttled:
-            return "thermally throttled"
+            return f"too hot ({t.heat_source})" if t.heat_source else "thermally throttled"
         if t.load > L.max_load:
             return f"load {t.load:.2f} per core is over {L.max_load}"
         if t.mem_free - g.bytes < L.min_free_mem:
@@ -182,19 +190,28 @@ class Router:
 
     def place(self, stage: Stage, p: Policy) -> Placement:
         g = stage.graph
-        end = time.monotonic() + p.queue_s
-        waited = False
+        start = time.monotonic()
+        end, cool_by = start + p.queue_s, start + float(p.opt("heat_wait", 600.0))
+        waited, seen_hot = False, set()
         while True:
             can, why = self.candidates(g, p)
             if not can:
                 raise RoutingError("no target can run this stage:\n  " + "\n  ".join(why))
             well, busy = [], []
             for b, t in can:
+                # Hot is not merely busy: nothing runs there until it is calm again.
+                if t.throttled or (b.name in seen_hot and t.heat):
+                    seen_hot.add(b.name)
+                    why.append(f"{b.name}: {self.unhealthy(b, t, g) if t.throttled else 'still cooling'}")
+                    continue
                 (busy if (no := self.unhealthy(b, t, g)) else well).append(b)
                 if no:
                     why.append(f"{b.name}: {no}")
-            if well or time.monotonic() >= end:
+            now = time.monotonic()
+            if well or (busy and now >= end):
                 break
+            if not busy and now >= cool_by:
+                raise TooHotError(f"every target that can run this stage is too hot, and none cooled in {now - start:.3g} s:\n  " + "\n  ".join(why))
             waited = True
             time.sleep(0.25)
         notes = ["waited for a healthy target"] if waited else []

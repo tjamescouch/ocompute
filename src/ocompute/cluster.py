@@ -16,7 +16,7 @@ import hashlib
 import math
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Sequence
 
 import numpy as np
@@ -24,6 +24,8 @@ import numpy as np
 from .backends.base import Backend, BackendError
 from .interp import _ufunc2
 from .ir import Graph, IRError, ShardSpec
+from .router import TooHotError
+from .thermal import Governor, governor
 
 MAX_TILES = 256
 MAX_SUMS = 64  # tiles of a float reduction, which cannot run as blocks
@@ -33,6 +35,7 @@ LEASE_S = 0.05  # how long a lease should take, unless the link is slow
 MAX_LEASE_BYTES = 256 << 20
 LATE_S = 0.1  # no lease is late before this
 TRY_S = 0.4  # the longest a first try of a bigger block may be expected to take
+HOPELESS = 10  # a target rated this many times slower at one tile than another at everything is only a last resort
 STRIKES = 2  # failures in a row before a machine is let go
 
 
@@ -145,6 +148,11 @@ class Lane:
     copies: int = 0
     busy_s: float = 0.0
     tallies: dict = field(default_factory=dict)
+    heat: Governor | None = None
+
+    @property
+    def hot(self) -> bool:
+        return self.heat is not None and self.heat.hot
 
     @property
     def rate(self) -> float | None:
@@ -154,7 +162,7 @@ class Lane:
 class Board:
     """The job's shared state. Every method takes the lock."""
 
-    def __init__(self, tiles: int, lanes: list[Lane], max_lease: int, strict: bool, blocky: bool = True):
+    def __init__(self, tiles: int, lanes: list[Lane], max_lease: int, strict: bool, blocky: bool = True, heat_wait: float = 600.0):
         self.cond = threading.Condition()
         self.ready: collections.deque[tuple[int, int]] = collections.deque([(0, tiles)])
         self.out: list[Lease] = []
@@ -162,6 +170,7 @@ class Board:
         self.results: list[tuple[int, Parts]] = []
         self.error: str | None = None
         self.stopped = False
+        self.heat_wait, self.hot_since, self.too_hot = heat_wait, None, False
 
     @property
     def over(self) -> bool:
@@ -186,7 +195,7 @@ class Board:
             return 1  # the first tile compiles the kernel and measures the target
         waiting = sum(b - a for a, b in self.ready)
         # Those still joining count: the first to start must not take their share.
-        others = sum(x.rate or lane.rate for x in self.lanes if x.state in ("joining", "ready") and x is not lane)
+        others = sum(x.rate or lane.rate for x in self.lanes if x.state in ("joining", "ready") and not x.hot and x is not lane)
         # Half of its fair share of what is left, so that leases shrink towards the end.
         most = min(math.ceil(waiting / 2 * lane.rate / (lane.rate + others)), self.max_lease)
         if self.blocky:
@@ -214,7 +223,8 @@ class Board:
     def take(self, lane: Lane) -> Lease | None:
         with self.cond:
             while not self.over and lane.state != "gone":
-                may = lane.state == "ready" or not any(x.state in ("joining", "ready") for x in self.lanes)
+                fit = lane.heat is None or lane.heat.ready()
+                may = fit and (lane.state == "ready" or not any(x.state in ("joining", "ready") and not x.hot for x in self.lanes))
                 if may and self.ready:
                     n = self._size(lane)  # looks at the queue, so before taking from it
                     a, b = self.ready.popleft()
@@ -233,6 +243,8 @@ class Board:
         with self.cond:
             lane, n = lease.lane, lease.last - lease.first
             lane.strikes = 0
+            if lane.heat:
+                lane.heat.ready(took)  # a warm machine now rests for as long
             seen = n / max(took - sum(t.compile_s for t in tallies.values()), 1e-6)
             block = blocks(n, self.blocky)[0]
             lane.rates[block] = 0.5 * (lane.rates.get(block, seen) + seen)
@@ -254,7 +266,7 @@ class Board:
                 self.out.remove(lease)
                 if not any(x.first == lease.first for x in self.out):
                     self.ready.appendleft((lease.first, lease.last))
-            lane.strikes += 1
+            lane.strikes += not (retryable and lane.heat and lane.heat.too_hot())  # stopping to cool is no fault
             lane.why = why
             if self.strict or not retryable or lane.strikes >= STRIKES:
                 lane.state = "gone"
@@ -264,9 +276,22 @@ class Board:
     def wait(self, threads: Sequence[threading.Thread] = ()) -> None:
         with self.cond:
             while not self.over:
-                self.cond.wait(0.5)
+                self.cond.wait(min(0.5, max(0.01, self.heat_wait)))
+                self._watch_heat()
                 if threads and not self.over and not any(t.is_alive() for t in threads):
                     self.error = "every lane stopped without saying why"  # a fault here, not in a target
+
+    def _watch_heat(self) -> None:
+        """Give up once every target left has been too hot for `heat_wait` seconds."""
+        here = [x for x in self.lanes if x.state != "gone"]
+        if self.over or self.out or not here or not all(x.hot for x in here):
+            self.hot_since = None
+            return
+        now = time.monotonic()
+        self.hot_since = self.hot_since or now
+        if now - self.hot_since >= self.heat_wait:
+            self.too_hot = True
+            self.error = f"every target left stayed too hot for {self.heat_wait:g} s: {', '.join(x.target.name for x in here)}"
 
     def stop(self) -> None:
         with self.cond:
@@ -294,7 +319,9 @@ class Cluster:
             t = b.probe()
             if not t.available:
                 return board.join(lane, "gone", t.reason)
-            busy = router.unhealthy(b, t, g)
+            busy = router.unhealthy(b, replace(t, throttled=False), g)  # heat has a stricter rule, in `take`
+            if not busy and not policy.targets and not lane.rates and self._hopeless(board, lane, spec, g):
+                busy = "rated too slow to help"
             board.join(lane, "reserve" if busy else "ready", busy or "")
         except Exception as e:  # a lane must always report, or the job would wait for it
             return board.join(lane, "gone", f"{type(e).__name__}: {e}"[:500])
@@ -307,6 +334,12 @@ class Cluster:
             else:
                 board.finish(lease, parts, tallies, time.perf_counter() - t0)
 
+    @staticmethod
+    def _hopeless(board: Board, lane: Lane, spec: ShardSpec, tile: Graph) -> bool:
+        """Even a first try can cost much: compiling a tile for an FPGA may take longer than the whole job elsewhere."""
+        others = [x.target.estimate(spec.graph) for x in board.lanes if x is not lane and x.state != "gone"]
+        return bool(others) and lane.target.estimate(tile) > HOPELESS * min(others)
+
     def run(self, spec: ShardSpec, inputs: list[np.ndarray], policy, targets: list[Backend], width: int) -> tuple[Parts, list[Lane]]:
         """Per-slot partial results in axis order, and what each target did."""
         N = spec.extent
@@ -317,8 +350,8 @@ class Cluster:
         arrays = [inputs[bd.index] if bd.kind == "input" else bd.data for bd in spec.bindings]
         folds = {o.shard_slot: o.reducer for o in spec.outputs if o.kind == "reduce" and o.dtype.exact}
         moved = sum(a.nbytes for a, ax in zip(arrays, axes) if ax is not None) + sum(o.size * o.dtype.storage.itemsize for o in graph.outputs) * tiles
-        lanes = [Lane(b, dict(self.rates.get((b.name, graph.hash), {}))) for b in targets]
-        board = Board(tiles, lanes, max(1, int(MAX_LEASE_BYTES / max(1, moved / tiles))), policy.strict, join)
+        lanes = [Lane(b, dict(self.rates.get((b.name, graph.hash), {})), heat=governor(b.host, None if b.host == "local" else b.heat)) for b in targets]
+        board = Board(tiles, lanes, max(1, int(MAX_LEASE_BYTES / max(1, moved / tiles))), policy.strict, join, float(policy.opt("heat_wait", 600.0)))
         memo: dict[int, str] = {}
         guard = threading.Lock()
 
@@ -359,6 +392,8 @@ class Cluster:
             board.wait(threads)
         finally:
             board.stop()
+        if board.too_hot:
+            raise TooHotError(board.error)
         if board.error:
             raise BackendError(board.error)
         with board.cond:

@@ -103,10 +103,19 @@ one of them, so all stay in use and later answers carry a note saying so.
 - A real cast to an integer or fixed-point carrier goes to the nearest value that fits, and NaN goes to 0. Integer casts wrap.
 - WebGPU lets a browser assume that NaN and infinity never happen. Tests, `min`, `max` and casts here look at the bits instead, but arithmetic is up to the browser.
 
+**Heat.** Each host reports calm, warm or hot, without admin rights: macOS thermal pressure, Linux sensors and throttle counters, `nvidia-smi`. A warm
+host rests between cluster tiles for as long as it worked. A hot one gets no new work until it is calm, and long loops pause between kernels. If every host stays hot for
+`heat_wait` seconds (600) the job fails instead of running anyway. A single kernel is never interrupted, and a host with no readings is not managed.
+Tested with faked readings only.
+
+**Jobs.** `python3 -m ocompute.mcp` lets an MCP client such as Claude submit jobs: a graph, or an expression like `(a @ b + a).sum(0)` that is parsed
+and never evaluated as Python. `ocompute.jobs.handle` is the same queue for an HTTP server to mount at `/jobs`, behind a bearer key. Jobs live in memory, so a restart loses them.
+
 **Browser ring.** `print(oc.browser_ring())`, then open that address in a few tabs. The local server only
 introduces the tabs and feeds the first one; tensors between stages go from tab to tab. Pass
 `host="0.0.0.0"` for other machines. Browsers offer WebGPU only on localhost or https, so give
-`cert` and `key` too, or those tabs compute in JavaScript.
+`cert` and `key` too, or those tabs compute in JavaScript. A device that cannot look up this machine's name can use
+its IP address instead. A browser without WebRTC, such as a PS5's, takes whole jobs when no better tab is open.
 
 **The address never moves.** It is always port 7117 with this machine's own room key, kept in `~/.config/ocompute/room`,
 so it can be bookmarked. If the port is taken, starting fails with an error instead of picking another. No page is
@@ -159,6 +168,21 @@ set a spending limit with the provider too. A failed teardown is reported on std
 evidence, `oc.sel.compare(source)` runs one program on every target, and `oc.sel.build_rtl(...)` hands it to
 [sel2rtl](https://github.com/tjamescouch/sel2rtl).
 
+**Video.** `python -m ocompute.video noisy.mp4 clean.mp4 --strength 6` removes noise or grain from a video file. ffmpeg decodes and
+encodes, and ocompute does the arithmetic between. It is ffmpeg's own `nlmeans` sum, and the pictures differ by at most one brightness
+level in 255. From a noisy 1080p file to a clean one, on an M3 Ultra whose GPU was also busy with something else:
+
+| | frames a second | likeness to the clean original (PSNR) |
+|---|---|---|
+| ocompute on Metal | 35 | 44.1 dB |
+| ffmpeg `nlmeans`, 4 threads | 1.6 | 42.6 dB, over fewer frames |
+| ffmpeg `hqdn3d`, a much simpler filter | 37 | 32.2 dB |
+| no filter: decode and encode only | 37 | 27.4 dB |
+
+The first frame waits about 4 s for compiling. `video.apply(fn, "in.mp4", "out.mp4")`, after `from ocompute import video`, runs any function of
+a frame's planes. Encoding and decoding stay with ffmpeg and the media hardware, which do them better.
+[benchmarks/video.py](benchmarks/video.py) repeats the measurement.
+
 **Derivatives.** `oc.derivative(fn)` differentiates programs made of `+ - * @`, integer powers, sums and slices. The result is exact
 over `GF(p)` and the integers, rounded over floats, and rounded down at each product over fixed point. Division, `exp`, `tanh`
 and the like are refused.
@@ -182,12 +206,14 @@ Version 0.1: names may still change. See [owl/product.md](owl/product.md) for th
   - [omni-jit](owl/components/omni-jit.md) — Tiered multi-target JIT compiler (Metal, CUDA, two-tier FPGA overlay, WGSL, CPU SWAR)
   - [fabric-router](owl/components/fabric-router.md) — Capability-, thermal-, and cost-aware heterogeneous scheduler
   - [backends](owl/components/backends.md) — Uniform execution contract across LAN nodes, FPGAs, cloud burst runtimes, and WebRTC browser rings
+  - [jobs](owl/components/jobs.md) — Job queue, HTTP handler and MCP server
   - [witness-monad](owl/components/witness-monad.md) — Composable monadic Witness wrapper for `sel` integration
 - **Behaviors:**
   - [jit-and-dispatch](owl/behaviors/jit-and-dispatch.md)
   - [data-parallel-sharding](owl/behaviors/data-parallel-sharding.md)
   - [cluster-scheduling](owl/behaviors/cluster-scheduling.md)
   - [browser-ring-execution](owl/behaviors/browser-ring-execution.md)
+  - [thermal-management](owl/behaviors/thermal-management.md)
   - [cross-hardware-verification](owl/behaviors/cross-hardware-verification.md)
 - **Constraints:** [owl/constraints.md](owl/constraints.md)
 

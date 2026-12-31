@@ -14,8 +14,8 @@ import weakref
 
 import numpy as np
 
-from .. import swar
-from ..codegen import Kernel, Program, driver, lower
+from .. import swar, thermal
+from ..codegen import HELD, Kernel, Program, driver, lower
 from ..interp import evaluate
 from ..ir import Graph, f16
 from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry
@@ -40,6 +40,7 @@ def run_program(p: Program, inputs, alloc, call) -> list:
     def walk(steps):
         for s in steps:
             if isinstance(s, Kernel):
+                thermal.checkpoint()
                 env[s.write] = call(s, [env[r] for r in s.reads], env[s.write])
             else:
                 need_t = _reads_counter(s.body, s.counter)
@@ -122,6 +123,17 @@ class CpuBackend(Backend):
         ptrs = np.array([a.ctypes.data for a in arrays], np.uintp)
         ends, team = np.zeros_like(ptrs), np.zeros(32, np.uint64)
         args = ptrs.ctypes.data, team.ctypes.data
+        thermal.checkpoint()
+        with thermal.watch(lambda n: team.__setitem__(HELD, n)):
+            self._team(fn, args, ends, wide)
+        where, outs = {a: k for k, a in enumerate(ptrs.tolist())}, []
+        for b, _ in p.outputs:
+            k = where[int(ends[b])]
+            outs.append(arrays[k] if k in mine else arrays[k].copy())
+            mine.discard(k)
+        return outs
+
+    def _team(self, fn, args, ends, wide: bool):
         helpers = [self.pool.submit(fn, *args, None) for _ in range(self.workers - 1)] if wide else []
         try:
             fn(*args, ends.ctypes.data)
@@ -129,12 +141,6 @@ class CpuBackend(Backend):
             for h in helpers:
                 if not h.cancel():
                     h.result()
-        where, outs = {a: k for k, a in enumerate(ptrs.tolist())}, []
-        for b, _ in p.outputs:
-            k = where[int(ends[b])]
-            outs.append(arrays[k] if k in mine else arrays[k].copy())
-            mine.discard(k)
-        return outs
 
     def execute(self, art: Artifact, inputs) -> RawResult:
         kind, *rest = art.payload
