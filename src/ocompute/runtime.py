@@ -1,9 +1,10 @@
 """Trace, route, compile, execute, witness: the path of one call."""
 from __future__ import annotations
 
-import concurrent.futures as cf
 import collections
+import concurrent.futures as cf
 import functools
+import itertools
 import threading
 import time
 from dataclasses import replace
@@ -68,6 +69,8 @@ class Runtime:
     def __init__(self, backends: Sequence[Backend] | None = None, hot_after: int = 8):
         self.router = Router({})
         self.jit = Jit(hot_after)
+        self._log: collections.deque[dict] = collections.deque(maxlen=50)  # the latest runs, for the dashboard
+        self._runs = itertools.count(1)
         self.cluster = Cluster(self)
         self._specs: collections.OrderedDict[tuple, ShardSpec | None] = collections.OrderedDict()
         for b in default_backends() if backends is None else backends:
@@ -238,7 +241,40 @@ class Runtime:
             if b.off_lan:
                 raise OffLanError(f"verify={name} sends data off the local network; call .verify('{name}(budget=...)') on the Witness instead")
 
+    def recent(self) -> list[dict]:
+        """The latest runs, newest first: timings and where they ran, never values."""
+        now, out = time.monotonic(), []
+        for e in reversed(list(self._log)):
+            e = dict(e)
+            t0, recs = e.pop("t0"), e.pop("records")
+            stages = []
+            for r in recs:
+                c = dict(r.counters)
+                stages.append({"target": r.target, "device": r.device, "ms": r.wall_s * 1e3, "cached": r.cached, "shard": c.get("shard"), "notes": [n[:300] for n in r.notes],
+                               "hops": [c[f"hop{i}"] for i in range(c.get("stages", 0)) if f"hop{i}" in c]})
+            out.append({**e, "ago_s": now - t0, "ms": (now - t0) * 1e3 if e["ms"] is None else e["ms"], "stages": stages})
+        return out
+
+    def checked(self, w: Witness):
+        """Note in the log what a check made after a run found."""
+        ids = {r.id for r in w.provenance}
+        for e in list(self._log):
+            if e["records"] and ids.issuperset(r.id for r in e["records"]):
+                e["trust"] = Witness(None, e["records"], w.evidence).trust
+
     def run(self, g: Graph, inputs: list[np.ndarray], policy="auto", single: bool = True, parents=(), before=((), ())) -> Witness:
+        job = {"id": next(self._runs), "state": "running", "t0": time.monotonic(), "ms": None, "trust": None, "error": "", "records": ()}
+        self._log.append(job)
+        try:
+            w = self._run(g, inputs, policy, single, parents, before)
+        except BaseException as e:
+            job.update(state="failed", ms=(time.monotonic() - job["t0"]) * 1e3, error=scrub(f"{type(e).__name__}: {e}")[:600])
+            raise
+        mine = {r.id for r in before[0]}
+        job.update(state="done", ms=(time.monotonic() - job["t0"]) * 1e3, trust=w.trust, records=tuple(r for r in w.provenance if r.id not in mine))
+        return w
+
+    def _run(self, g: Graph, inputs: list[np.ndarray], policy, single: bool, parents, before) -> Witness:
         p = parse_via(policy)
         self._check_referee(p)
         outs, records = self.run_encoded(g, inputs, p, parents)

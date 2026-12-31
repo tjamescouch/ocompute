@@ -2,11 +2,15 @@
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
+import socket
 import subprocess
+import sys
 import tempfile
 import time
+import types
 
 import numpy as np
 import pytest
@@ -16,6 +20,7 @@ import ocompute as oc
 from ocompute.backends import browser
 from ocompute.backends.base import BackendError
 from ocompute.backends.browser import BrowserRing
+from ocompute.backends.cpu import CpuBackend
 from ocompute.backends.oracle import OracleBackend
 from ocompute.interp import evaluate
 from ocompute.ir import partition
@@ -223,3 +228,119 @@ def test_f64_is_kept_out_of_webgpu():
     g, _ = oc.trace(lambda a: a * 2, [(oc.f64, (3,))])
     from ocompute.backends.browser import _program
     assert _program(g, "wgsl") is None and _program(g, "js")
+
+
+# ---------------------------------------------------------------- the address and the dashboard
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(browser, "ROOM", tmp_path / "ocompute" / "room")
+    monkeypatch.setattr(browser.saved_room, "__defaults__", (browser.ROOM,))
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    monkeypatch.setattr(browser, "PORT", s.getsockname()[1])
+    s.close()
+    made = []
+
+    def start():
+        made.append(Runtime([CpuBackend(), OracleBackend(), BrowserRing()]))
+        monkeypatch.setattr(oc, "runtime", lambda: made[-1])
+        return made[-1], oc.browser_ring()
+
+    yield start
+    for rt in made:
+        rt.close()
+
+
+def test_the_address_never_moves(home):
+    a, first = home()
+    assert first == f"http://127.0.0.1:{browser.PORT}/#room={browser.ROOM.read_text().strip()}"
+    assert browser.ROOM.stat().st_mode & 0o077 == 0
+    with pytest.raises(BackendError, match=f"port {browser.PORT} is in use"):
+        home()
+    boot = a.router.backends["browser-ring"].boot
+    a.close()
+    b, again = home()
+    assert again == first and b.router.backends["browser-ring"].boot != boot
+    assert oc.dashboard() == first.replace("/#", "/dashboard#")
+
+
+def test_a_closed_ring_stops_answering():
+    ring = BrowserRing()
+    ring.serve()
+    port = ring.httpd.server_address[1]
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.request("GET", "/")
+    assert c.getresponse().read()
+    c.auto_open = 0  # the same connection, or none
+    ring.close()
+    with pytest.raises((http.client.HTTPException, OSError)):
+        c.request("GET", "/")
+        c.getresponse()
+
+
+def test_pages_are_never_stale(monkeypatch, tmp_path):
+    def page(ring, path="/"):
+        _, body, h = ask(ring, path)
+        assert h["Cache-Control"] == "no-store"
+        used = re.findall(rb'(?:src|href)="([\w.]+\.(?:js|css))(?:\?v=(\w+))?"', body)
+        assert len(used) == 3 and all(tag for _, tag in used), used
+        return [tag for _, tag in used]
+
+    shutil.copytree(browser.WEB, tmp_path / "web")
+    monkeypatch.setattr(browser, "WEB", tmp_path / "web")
+    seen = []
+    for _ in range(2):
+        ring = BrowserRing()
+        ring.serve()
+        tags = {*page(ring), *page(ring, "/dashboard")}
+        assert len(tags) == 1 and tags != {b"0"}
+        assert ask(ring, f"/worker.js?v={tags.copy().pop().decode()}")[0] == 200
+        seen.append(tags.pop())
+        # A tab left over from an earlier server is told to start again, even where its number is in use.
+        ask(ring, "/join", {"info": {}})
+        assert json.loads(ask(ring, "/poll", {"cadence": 1, "links": [], "boot": None}, peer="1")[1])["boot"] == ring.boot
+        assert ask(ring, "/poll", {"cadence": 1, "links": [], "boot": "older"}, peer="1")[0] == 404
+        ring.close()
+        (tmp_path / "web" / "worker.js").write_text("// changed")
+    assert seen[0] != seen[1]
+
+
+def test_the_dashboard_state(home):
+    rt, _ = home()
+    ring = rt.router.backends["browser-ring"]
+    assert ask(ring, "/state", token="guess")[0] == 403
+    f = oc.omnijit(lambda a: a + 1, rt=rt, via="cpu")
+    x = np.zeros(3, np.float32)
+    w = f(f(x))
+    assert [j["trust"] for j in rt.recent()] == ["UNVERIFIED"] * 2
+    w.verify()
+    assert [j["trust"] for j in rt.recent()] == ["AGREE", "UNVERIFIED"]  # only the run that was checked
+    with pytest.raises(oc.RoutingError):
+        oc.omnijit(lambda a: a + 1, rt=rt, via="(browser-ring, peers=1, strict=true)")(np.zeros(3, np.int64))
+    ask(ring, "/join", {"info": {"gpu": True, "adapter": "test gpu"}})
+    end = time.monotonic() + 10
+    while (s := json.loads(ask(ring, "/state")[1]))["targets"][0]["available"] is None and time.monotonic() < end:
+        time.sleep(0.05)
+    assert [t["name"] for t in s["targets"] if t["available"]] == ["cpu", "oracle", "browser-ring"]
+    bad, second, first = s["jobs"]
+    assert bad["state"] == "failed" and bad["error"]
+    assert first["state"] == second["state"] == "done" and second["trust"] == "AGREE"
+    assert len(first["stages"]) == len(second["stages"]) == 1  # not the stage it was handed
+    assert s["peers"][0]["adapter"] == "test gpu" and s["now"] is None and s["machines"][0]["cores"] >= 1
+
+
+def test_jobs_go_to_the_jobs_module(monkeypatch):
+    ring = BrowserRing()
+    ring.serve()
+    monkeypatch.setitem(sys.modules, "ocompute.jobs", None)
+    assert ask(ring, "/jobs", {})[0] == 404
+    got = []
+    mod = types.ModuleType("ocompute.jobs")
+    mod.handle = lambda method, path, headers, body, key: got.append((method, path, body, key)) or (202, {"Cache-Control": "no-store"}, b"ok")
+    monkeypatch.setitem(sys.modules, "ocompute.jobs", mod)
+    assert ask(ring, "/jobs/7?x=1", b"secret")[:2] == (202, b"ok")
+    assert got == [("POST", "/jobs/7?x=1", b"", ring.token)]  # no key, so its body was not read
+    assert ask(ring, "/jobs", host="evil.example")[0] == 403 and len(got) == 1
+    ring.close()
