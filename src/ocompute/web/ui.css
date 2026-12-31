@@ -1,0 +1,44 @@
+/* Shared by the peer page and the dashboard. */
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f6f6f4, #111111);
+  --card: light-dark(#ffffff, #191919);
+  --line: light-dark(#e4e4e0, #2c2c2c);
+  --ink: light-dark(#191919, #efefef);
+  --soft: light-dark(#666666, #9c9c9c);
+  --accent: light-dark(#257de0, #338ced);
+  --good: #0aac23;
+  --warn: #fbb315;
+  --bad: #dc3c3d;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, sans-serif }
+main { max-width: 1200px; margin: 0 auto; padding: 24px clamp(16px, 4vw, 32px) 48px }
+h1, h2, p { margin: 0 }
+h1 { font-size: 20px; font-weight: 650; letter-spacing: -.01em }
+h2 { font-size: 14px; font-weight: 600 }
+a { color: inherit }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+.soft { color: var(--soft) }
+.small { font-size: 13px }
+.mono { font-family: var(--mono); font-size: 13px }
+.num { font-variant-numeric: tabular-nums }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; min-width: 0 }
+/* State is always a dot and a word, never the colour alone. */
+.state { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap }
+.state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--soft); flex: none }
+.state.good::before { background: var(--good) }
+.state.warn::before { background: var(--warn) }
+.state.bad::before { background: var(--bad) }
+.state.busy::before { background: var(--accent); animation: pulse 1.2s ease-in-out infinite }
+@keyframes pulse { 50% { opacity: .3 } }
+.ring { display: block; width: 100%; height: auto }
+.ring .link { stroke: var(--line); stroke-width: 1.5; fill: none }
+.ring .node { fill: var(--card); stroke: var(--soft); stroke-width: 1.5 }
+.ring .me .node { stroke: var(--accent); stroke-width: 2.5 }
+.ring .busy .node { fill: var(--accent); stroke: var(--accent) }
+.ring .away .node { opacity: .45 }
+.ring text { fill: var(--ink); font: 600 13px system-ui, sans-serif; text-anchor: middle; dominant-baseline: central }
+.ring .busy text { fill: #fff }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important } }

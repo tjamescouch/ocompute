@@ -1,6 +1,7 @@
 // One peer of a browser ring. The page's server introduces peers and hands
 // work to the first of them; tensors between peers go over WebRTC only.
 'use strict';
+const VERSION = new URL(document.currentScript.src).search; // so a new page never gets an old worker
 const args = new URLSearchParams(location.hash.slice(1));
 const TOKEN = args.get('room') || '';
 const QUOTA = { bytes: Number(args.get('maxbytes')) || 2 ** 30, invocations: Number(args.get('maxsteps')) || 1e10, ms: Number(args.get('maxms')) || 60000 };
@@ -9,9 +10,74 @@ const peers = new Map(); // id -> { pc, data, ctl, last, parts, want, got, queue
 const kept = new Map(); // `${job}:${stage}` -> frame: this peer's checkpoints
 let me = 0, info = {}, cadence = 1, task = null, status = null;
 
-const $ = (id) => document.getElementById(id);
-const log = (s) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${s}\n${$('log').textContent}`.slice(0, 4000); };
+const $ = ui.$;
+const events = [];
+const log = (s) => { events.unshift(`${new Date().toLocaleTimeString()} ${s}`); events.length = Math.min(events.length, 100); $('log').textContent = events.join('\n'); };
 const post = (path, body, raw) => fetch(path, { method: 'POST', headers: { 'X-Ring-Token': TOKEN, 'X-Ring-Peer': String(me) }, body: raw || JSON.stringify(body) });
+
+// ---- the screen
+
+const seen = { stages: 0, ms: 0, bytes: 0, recent: [] }; // what this tab has done since it joined
+let doing = null; // the stage running here now: { job, stage, stages }
+let ended = false; // out of the ring: the headline says why, and stays
+function say(tone, word, title, about) {
+  $('word').className = `state ${tone}`;
+  if ($('word').textContent !== word) $('word').textContent = word;
+  if ($('state').textContent !== title) $('state').textContent = title; // a live region: speak only changes
+  if ($('about').textContent !== about) $('about').textContent = about;
+  document.title = `${word} · ocompute`;
+}
+function show() {
+  if (ended || !me) return;
+  const near = [...peers.keys()].filter(up), all = [me, ...near].sort((a, b) => a - b), n = all.length;
+  if (doing) say('busy', 'Running', `Running stage ${doing.stage + 1} of ${doing.stages}`, `Job ${doing.job}. Keep this tab open until it finishes.`);
+  else if (n === 1) say('good', 'Ready', 'Ready for work', 'This is the only tab in the ring. It works alone, or open the same address in more tabs to share the load.');
+  else say('good', 'Ready', 'Ready for work', 'Keep this tab open to lend this device to the ring. Close it to leave.');
+  ui.ring($('ring'), all.map((id) => ({ id, me: id === me, busy: id === me && !!doing, title: id === me ? `Tab ${id}, this one` : `Tab ${id}` })), near.map((id) => [me, id]));
+  $('caption').textContent = n === 1 ? `This is tab ${me}` : `This is tab ${me}, linked to ${n - 1} other${n > 2 ? 's' : ''}`;
+  $('nstages').textContent = seen.stages.toLocaleString();
+  $('ntime').textContent = seen.ms ? ui.ms(seen.ms) : '0 ms';
+  $('nbytes').textContent = ui.bytes(seen.bytes);
+}
+function ran(job, stage, stages, r, bytes) {
+  if (!r.error) { seen.stages++; seen.ms += r.ms; seen.bytes += bytes; }
+  seen.recent = [{ job, stage, stages, r, bytes }, ...seen.recent].slice(0, 8);
+  $('none').hidden = true;
+  $('recent').hidden = false;
+  $('rows').replaceChildren(...seen.recent.map((x) => ui.el('tr', {}, ui.el('td', {}, String(x.job)), ui.el('td', {}, `${x.stage + 1} of ${x.stages}`),
+    ui.el('td', { title: x.r.error || x.r.note || null }, x.r.error ? ui.el('span', { class: 'state bad' }, 'Failed') : x.r.kind === 'webgpu' ? 'GPU' : 'JavaScript'),
+    ui.el('td', { class: 'r' }, ui.bytes(x.bytes)), ui.el('td', { class: 'r' }, x.r.error ? '' : ui.ms(x.r.ms)))));
+}
+function introduce() {
+  $('device').textContent = info.gpu ? info.adapter : 'Processor (no GPU in use)';
+  $('how').textContent = info.gpu ? 'WebGPU, on this device’s graphics processor'
+    : args.get('gpu') === 'off' ? 'JavaScript, because this address turns the GPU off'
+      : window.isSecureContext ? 'JavaScript, which is slower. This browser offers no usable WebGPU.'
+        : 'JavaScript, which is slower. Browsers allow WebGPU only over https or on localhost.';
+  $('speedname').hidden = $('speed').hidden = info.gpu;
+  if (!info.gpu) $('speed').textContent = `About ${ui.ops(info.jsOps)}, measured on joining`;
+  $('facts').hidden = $('figure').hidden = false;
+  $('copy').hidden = !navigator.clipboard;
+}
+function end(tone, word, title, about) {
+  ended = true;
+  $('figure').hidden = $('copy').hidden = true;
+  $('totals').hidden = $('work').hidden = !me; // never got in: nothing to total
+  say(tone, word, title, about);
+}
+// The address never moves, so wait for the server there and load whatever page it has then.
+function reconnect() {
+  end('warn', 'Reconnecting', 'Reconnecting to the ring', 'ocompute has stopped or restarted. This tab rejoins by itself when it is back.');
+  setInterval(async () => {
+    try { if ((await fetch('./', { cache: 'no-store' })).ok) location.reload(); } catch { /* not back yet */ }
+  }, 2000);
+}
+$('dash').href = `dashboard#room=${encodeURIComponent(TOKEN)}`;
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(location.href); $('copy').textContent = 'Copied'; } catch { $('copy').textContent = 'Copy the address bar instead'; }
+  setTimeout(() => { $('copy').textContent = 'Copy address for another tab'; }, 2000);
+};
+addEventListener('hashchange', () => location.reload()); // another room
 
 // ---- frames: the same format as ocompute/wire.py
 
@@ -42,7 +108,7 @@ function unpack(buf) {
 
 let worker = null, calls = new Map(), next = 1;
 function startWorker() {
-  worker = new Worker('worker.js');
+  worker = new Worker(`worker.js${VERSION}`);
   worker.onmessage = ({ data: m }) => { calls.get(m.id)?.(m); calls.delete(m.id); };
   worker.onerror = (e) => { for (const f of calls.values()) f({ error: `worker: ${e.message}` }); calls.clear(); };
   return ask({ init: true, gpu: args.get('gpu') !== 'off' });
@@ -77,6 +143,7 @@ function link(id, offer) {
       ch.bufferedAmountLowThreshold = 1 << 20;
       ch.onmessage = (e) => { p.last = performance.now(); receive(p, e.data); };
     }
+    ch.onopen = show;
     ch.onclose = () => drop(id, 'left');
   };
   pc.ondatachannel = (e) => attach(e.channel);
@@ -111,6 +178,7 @@ function drop(id, why) {
   peers.delete(id);
   p.pc.close();
   log(`peer ${id} ${why}`);
+  show();
   lost(id);
 }
 const tell = (id, m) => (id === me ? control(me, m) : up(id) && peers.get(id).ctl.send(JSON.stringify(m)));
@@ -160,10 +228,16 @@ async function arrived(buf) {
   const { plan, stage, epoch, dead } = m, root = plan.ring[0], s = plan.stages[stage];
   tell(root, { t: 'started', job: plan.job, epoch, stage, peer: me });
   log(`job ${plan.job}: stage ${stage + 1} of ${plan.stages.length}`);
+  const bytes = arrays.reduce((n, a) => n + a.data.byteLength, 0), mine = doing = { job: plan.job, stage, stages: plan.stages.length };
+  show();
   const r = await ask({ stage: s, arrays: arrays.map((a) => a.data), quota: QUOTA }, QUOTA.ms);
+  if (doing === mine) doing = null;
+  ran(plan.job, stage, plan.stages.length, r, bytes);
+  if (r.error) log(`job ${plan.job}: stage ${stage + 1} failed: ${r.error}`);
+  show();
   if (r.error) return tell(root, { t: 'failed', job: plan.job, epoch, stage, peer: me, error: r.error });
   const out = r.out.map((data, i) => ({ type: s.gives[i].dtype, shape: s.gives[i].shape, data }));
-  const record = { stage, peer: me, kind: r.kind, note: r.note, ms: r.ms, device: r.kind === 'webgpu' ? info.adapter : 'javascript', in_bytes: arrays.reduce((n, a) => n + a.data.byteLength, 0) };
+  const record = { stage, peer: me, kind: r.kind, note: r.note, ms: r.ms, device: r.kind === 'webgpu' ? info.adapter : 'javascript', in_bytes: bytes };
   if (stage + 1 < plan.stages.length) return forward(plan, stage + 1, epoch, dead, out, record);
   send(root, pack({ t: 'final', job: plan.job, record }, out));
 }
@@ -226,11 +300,18 @@ function settle(head, arrays) {
 
 async function main() {
   info = (await startWorker()).info;
-  const r = await post('join', { info });
-  if (!r.ok) { $('state').textContent = `The ring refused this tab (${r.status}). Open the address ocompute printed.`; return; }
+  introduce();
+  let r;
+  try { r = await post('join', { info }); } catch { return reconnect(); }
+  if (r.status === 503) {
+    end('warn', 'Ring full', 'The ring is full', 'It has all the tabs it can take. This one tries again every 10 seconds.');
+    return setTimeout(() => location.reload(), 10000);
+  }
+  if (!r.ok) return end('bad', 'Refused', 'The ring refused this tab', `The room key in this address is missing or wrong (${r.status}). Open the full address ocompute printed.`);
   const j = await r.json();
   me = j.id;
-  $('state').textContent = `Peer ${me}: ${info.gpu ? info.adapter : 'no WebGPU here, computing in JavaScript'}`;
+  log(`joined as peer ${me}`);
+  show();
   let last = performance.now();
   setInterval(() => {
     const t = performance.now();
@@ -242,16 +323,17 @@ async function main() {
     }
   }, 1000);
   for (const id of j.peers) offerTo(id).catch((e) => log(String(e)));
-  for (let misses = 0; misses < 5;) {
+  for (let misses = 0, boot = null; misses < 5;) {
     try {
-      const a = await post('poll', { cadence, links: [...peers.keys()].filter(up), status });
+      const a = await post('poll', { cadence, links: [...peers.keys()].filter(up), status, boot });
       if (!a.ok) break;
       const m = await a.json();
       misses = 0;
+      boot = m.boot ?? null;
       for (const s of m.signals) signalled(s).catch((e) => log(String(e)));
       if (m.job) begin(m.job).catch((e) => log(String(e)));
     } catch (e) { misses++; await new Promise((f) => setTimeout(f, 500)); }
   }
-  $('state').textContent = 'The ring has closed.';
+  reconnect();
 }
 main();

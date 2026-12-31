@@ -99,8 +99,19 @@ rounding alone could tip a result either way (a comparison at a tie, say) the ch
 
 **Browser ring.** `print(oc.browser_ring())`, then open that address in a few tabs. The local server only
 introduces the tabs and feeds the first one; tensors between stages go from tab to tab. Pass
-`host="<your LAN address>"` for other machines. Browsers offer WebGPU only on localhost or https, so give
+`host="0.0.0.0"` for other machines. Browsers offer WebGPU only on localhost or https, so give
 `cert` and `key` too, or those tabs compute in JavaScript.
+
+**The address never moves.** It is always port 7117 with this machine's own room key, kept in `~/.config/ocompute/room`,
+so it can be bookmarked. If the port is taken, starting fails with an error instead of picking another. No page is
+cached, and tabs left open reload themselves when ocompute restarts. Anyone with the address can join the
+ring and read the dashboard; delete the file to change the key.
+
+**Dashboard.** `print(oc.dashboard())` gives its address: what is running, recent runs and where each stage went,
+which back ends are ready and why the others are not, the tabs in the ring, and this machine's load, memory and heat
+where it reports them. It shows the Python process that started it, and shows timings and errors but no data.
+
+![The dashboard, with recent runs, back ends, browser tabs and this machine](docs/dashboard.png)
 
 **LAN.** `for n in oc.lan_nodes(): oc.runtime().register(n)` adds each machine in Command Center's registry
 as `lan-<name>`, over SSH with its pinned host keys. `ocompute` must be installed there.
