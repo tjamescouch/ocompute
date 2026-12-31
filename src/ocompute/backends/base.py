@@ -12,7 +12,10 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .. import thermal
 from ..ir import Graph
+
+PROTOCOL = 3  # what a worker and its caller must agree on
 
 
 class BackendError(RuntimeError):
@@ -32,6 +35,8 @@ class Telemetry:
     mem_free: int = 1 << 62
     disk_free: int = 1 << 62
     throttled: bool = False
+    heat: int | None = None  # 0 calm, 1 warm, 2 or more hot, None: nothing reports it
+    heat_source: str = ""
 
 
 @dataclass
@@ -63,6 +68,7 @@ class Backend:
     off_lan = False  # data leaves the local network
     local = True  # shares this host's thermals and memory
     auto = True  # `via auto` may choose it
+    host = "local"  # the machine whose heat this target shares
     # Rough figures for automatic placement, in seconds, scalar ops/s, bytes/s.
     latency_s, ops_per_s, bytes_per_s = 0.0, 1e9, 1e10
 
@@ -86,6 +92,10 @@ class Backend:
         """`execute`, for targets that read options or a budget from `via`."""
         return self.execute(art, inputs)
 
+    def heat(self) -> tuple[int | None, str]:
+        """The last known heat of `host`, without waiting for a new reading."""
+        return thermal.peek()
+
     def estimate(self, g: Graph) -> float:
         c = g.cost()
         return self.latency_s + c["ops"] / self.ops_per_s + c["transfer_bytes"] / self.bytes_per_s
@@ -107,23 +117,24 @@ def _run(*cmd) -> str:
 
 
 def host_telemetry(ttl: float = 2.0) -> dict:
-    """Load, free memory, free disk and thermal state of this machine."""
+    """Load, free memory, free disk and heat of this machine."""
     global _cache
-    if _cache and time.monotonic() - _cache[0] < ttl:
-        return dict(_cache[1])
-    mem, throttled = 1 << 62, False
+    if not (_cache and time.monotonic() - _cache[0] < ttl):
+        _cache = (time.monotonic(), _measure())
+    heat, source = thermal.level()  # has a shorter life of its own
+    return {**_cache[1], "throttled": (heat or 0) >= 2, "heat": heat, "heat_source": source}
+
+
+def _measure() -> dict:
+    mem = 1 << 62
     if sys.platform == "darwin":
         out = _run("vm_stat")
         page = int(m[1]) if (m := re.search(r"page size of (\d+)", out)) else 16384
         pages = sum(int(x) for x in re.findall(r"Pages (?:free|inactive|speculative|purgeable):\s+(\d+)", out))
         mem = pages * page or mem
-        limit = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", _run("pmset", "-g", "therm"))
-        throttled = bool(limit) and int(limit[1]) < 100
     elif os.path.exists("/proc/meminfo"):
         with open("/proc/meminfo") as f:
             if m := re.search(r"MemAvailable:\s+(\d+)", f.read()):
                 mem = int(m[1]) * 1024
     load = os.getloadavg()[0] / (os.cpu_count() or 1) if hasattr(os, "getloadavg") else 0.0
-    info = {"load": load, "mem_free": mem, "disk_free": shutil.disk_usage(os.getcwd()).free, "throttled": throttled}
-    _cache = (time.monotonic(), info)
-    return dict(info)
+    return {"load": load, "mem_free": mem, "disk_free": shutil.disk_usage(os.getcwd()).free}

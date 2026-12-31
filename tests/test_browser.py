@@ -344,3 +344,28 @@ def test_jobs_go_to_the_jobs_module(monkeypatch):
     assert got == [("POST", "/jobs/7?x=1", b"", ring.token)]  # no key, so its body was not read
     assert ask(ring, "/jobs", host="evil.example")[0] == 403 and len(got) == 1
     ring.close()
+
+
+def test_a_job_sent_to_the_rings_address_is_run():
+    """The real job queue behind the real server: nothing here is a stand-in."""
+    import urllib.error
+    import urllib.request
+    ring = BrowserRing()
+    base, _, room = ring.serve().partition("/#room=")
+
+    def call(path, body=None, key=room):
+        r = urllib.request.Request(base + path, body, {"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(r, timeout=30) as a:
+            assert a.headers["Cache-Control"] == "no-store"
+            return json.loads(a.read())
+
+    try:
+        spec = {"program": "(x * x).sum()", "inputs": {"x": {"dtype": "i64", "data": [1, 2, 3]}}}
+        s = call("/jobs?wait=20", json.dumps(spec).encode())
+        assert s["state"] == "done"
+        assert "14" in json.dumps(call(f"/jobs/{s['id']}/result"))
+        with pytest.raises(urllib.error.HTTPError) as e:
+            call("/jobs", key="wrong")
+        assert e.value.code == 401
+    finally:
+        ring.close()

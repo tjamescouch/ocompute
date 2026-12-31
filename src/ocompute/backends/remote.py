@@ -20,7 +20,7 @@ import time
 from .. import wire
 from ..cluster import Tally, cut
 from ..ir import Graph
-from .base import Artifact, Backend, BackendError, RawResult, Telemetry
+from .base import PROTOCOL, Artifact, Backend, BackendError, RawResult, Telemetry
 
 
 class _Pipe:
@@ -105,19 +105,53 @@ class RemoteBackend(Backend):
 
     def __init__(self, name: str, command: list[str], timeout: float = 600.0, target: str | None = None, env: dict | None = None):
         super().__init__()
-        self.name = self.label = name
+        self.name = self.label = self.host = name
+        self._heat: tuple[int | None, str] = (None, "not heard from yet")
+        self._heard = float("-inf")
+        self._asking = False
         self.pipe, self.timeout, self.target = _Pipe(command, env), timeout, target
         self._seen: tuple[float, Telemetry] | None = None
-        self.protocol = 0  # what the worker said it speaks
+
+    def _talk(self, head: dict, arrays=(), timeout: float = 60.0) -> tuple[dict, list]:
+        """One exchange with a worker that speaks as we do. Every reply says how hot it is."""
+        h, outs = self.pipe.ask(head, arrays, timeout)
+        if (theirs := h.get("protocol", 1)) != PROTOCOL:
+            self.pipe.close()
+            raise BackendError(f"{self.name} speaks worker protocol {theirs} and this side speaks {PROTOCOL}; update ocompute so that both are the same version")
+        self._heat, self._heard = (h.get("heat"), f"{self.name}: {h.get('heat_source')}"), time.monotonic()
+        return h, outs
+
+    def heat(self) -> tuple[int | None, str]:
+        """The far machine's heat as last heard. Asks again only if the line is
+        open and idle, and never waits: a busy worker watches its own heat."""
+        proc = self.pipe.proc
+        if time.monotonic() - self._heard > 1 and not self._asking and proc and proc.poll() is None:
+            self._asking = True
+
+            def ask():
+                try:
+                    if self.lock.acquire(blocking=False):
+                        try:
+                            if self.pipe.proc is proc:
+                                self._talk({"op": "probe"}, timeout=20)
+                        except BackendError as e:
+                            self._heat = None, f"{self.name}: {e}"
+                        finally:
+                            self.lock.release()
+                finally:
+                    self._asking = False
+
+            threading.Thread(target=ask, name="ocompute-heat", daemon=True).start()
+        return self._heat
 
     def probe(self) -> Telemetry:
         with self.lock:
-            if self._seen and time.monotonic() - self._seen[0] < 5:
+            if self._seen and time.monotonic() - self._seen[0] < (0.5 if self._seen[1].throttled else 5):
                 return self._seen[1]
             try:
-                h, _ = self.pipe.ask({"op": "probe"}, timeout=20)
-                self.protocol = int(h.get("protocol", 1))
-                t = Telemetry(True, "", f"{self.name} ({', '.join(h['targets'])})", h["load"], h["mem_free"], h["disk_free"], h["throttled"])
+                h, _ = self._talk({"op": "probe"}, timeout=20)
+                t = Telemetry(True, "", f"{self.name} ({', '.join(h['targets'])})", h["load"], h["mem_free"], h["disk_free"], h["throttled"],
+                              *self._heat)
             except (BackendError, KeyError) as e:
                 t = Telemetry(False, f"no worker: {e}")
             self._seen = (time.monotonic(), t)
@@ -131,17 +165,15 @@ class RemoteBackend(Backend):
 
     def _ask(self, art, inputs, timeout) -> RawResult:
         with self.lock:
-            h, outs = self.pipe.ask({"op": "run", "graph": art.source, "hash": art.ir_hash, "target": self.target}, inputs, timeout)
+            h, outs = self._talk({"op": "run", "graph": art.source, "hash": art.ir_hash, "target": self.target}, inputs, timeout)
         if not h.get("ok"):
             raise BackendError(f"{self.name}: {h.get('error')}", retryable=bool(h.get("retryable")))
-        c = {"remote_wall_s": round(h["wall_s"], 6), **h["counters"]}
+        c = {"remote_wall_s": round(h["wall_s"], 6), "remote_compile_s": round(h["compile_s"], 6), **h["counters"]}
         return RawResult(outs, h["kernel_s"], f"{self.name}: {h['device']}", h["precision"], c, h["notes"], f"{self.name}/{h['label']}")
 
     def run_lease(self, graphs: dict[int, Graph], axes, arrays, start: int, stop: int, widths, folds, name, tile: int) -> tuple[list, dict[str, Tally]]:
         """Tiles of one lease in one round trip. A graph, and an input that every
         tile reads whole, goes over the link once and is then known by its hash."""
-        if self.protocol < 2:
-            raise BackendError(f"{self.name} runs an older worker that takes no leases; update ocompute there")
         with self.lock:
             self.pipe.open()
             for again in (False, True):
@@ -159,7 +191,7 @@ class RemoteBackend(Backend):
                         new.add(h)
                 sent = {g.hash: None if g.hash in known else g.to_json() for g in graphs.values()}
                 new |= {h for h, t in sent.items() if t}
-                h, outs = self.pipe.ask({"op": "tiles", "graphs": sent, "widths": [[w, graphs[w].hash] for w in widths], "inputs": inputs,
+                h, outs = self._talk({"op": "tiles", "graphs": sent, "widths": [[w, graphs[w].hash] for w in widths], "inputs": inputs,
                                          "folds": sorted(folds.items()), "tile": tile, "target": self.target}, send, self.timeout)
                 if h.get("ok"):
                     self.pipe.has |= new
@@ -187,7 +219,7 @@ def local_workers(n: int, threads: int | None = None, target: str | None = "cpu"
     env = {"OCOMPUTE_THREADS": str(threads or max(1, (os.cpu_count() or 1) // n)), "PYTHONPATH": os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")]))}
     made = [RemoteBackend(f"local-{i}", [sys.executable, "-m", "ocompute.worker"], target=target, env=env) for i in range(n)]
     for b in made:
-        b.local = True
+        b.local, b.host = True, "local"  # they share this machine's heat
     return made
 
 

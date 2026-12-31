@@ -5,14 +5,20 @@ import time
 
 import numpy as np
 
-from .. import swar
+from .. import swar, thermal
 from ..codegen import DIALECTS, lower
 from ..ir import Graph
 from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry
 from .cpu import run_program
 
 FLUSH = 256  # bound the lazy graph of a long loop without splitting ~200-step stencils
+SLICE_S = 1.0  # aim to look at the clock, and the heat, about this often
 WARM_BYTES = 64 << 20
+
+
+def flush_after(kernels: int, seconds: float) -> int:
+    """How many kernels to queue next, given how long the last ones took."""
+    return max(1, min(FLUSH, int(SLICE_S * kernels / max(seconds, 1e-9))))
 
 
 class MetalBackend(Backend):
@@ -52,6 +58,7 @@ class MetalBackend(Backend):
         mx = self._load()
         packed = swar.packable(g)
         p = lower(swar.rewrite(g) if packed else g, "metal")
+        p.long = g.ops > 0.2 * self.ops_per_s  # might run for longer than a glance
         specs = {}
         with self.lock, mx.stream(mx.gpu):
             warm = []
@@ -92,18 +99,24 @@ class MetalBackend(Backend):
             inputs = [swar.pack(a) for a in inputs]
         with self.lock, mx.stream(mx.gpu):
             t0 = time.perf_counter()
-            pending = 0
+            pending = queued = 0
+            flush, mark = (8 if p.long else FLUSH), t0
 
             def alloc(b, data):
                 return None if data is None else mx.array(np.ascontiguousarray(data, b.dtype.storage).reshape(-1))
 
             def call(k, reads, _):
-                nonlocal pending
+                nonlocal pending, queued, flush, mark
                 fn, grid, tg, shapes, dtypes = specs[k.name]
                 out = fn(inputs=reads, grid=grid, threadgroup=tg, output_shapes=shapes, output_dtypes=dtypes)[0]
                 pending += 1
-                if pending % FLUSH == 0:  # bound the lazy graph of a long loop
+                queued += 1
+                if queued >= flush:  # bound the lazy graph of a long loop
                     mx.eval(out)
+                    now = time.perf_counter()
+                    flush, queued = flush_after(queued, now - mark), 0
+                    thermal.checkpoint()  # the GPU is idle here, so a pause is a real one
+                    mark = time.perf_counter()
                 return out
 
             try:
