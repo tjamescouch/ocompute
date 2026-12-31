@@ -265,6 +265,20 @@ def test_the_address_never_moves(home):
     assert oc.dashboard() == first.replace("/#", "/dashboard#")
 
 
+def test_a_closed_ring_stops_answering():
+    ring = BrowserRing()
+    ring.serve()
+    port = ring.httpd.server_address[1]
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    c.request("GET", "/")
+    assert c.getresponse().read()
+    c.auto_open = 0  # the same connection, or none
+    ring.close()
+    with pytest.raises((http.client.HTTPException, OSError)):
+        c.request("GET", "/")
+        c.getresponse()
+
+
 def test_pages_are_never_stale(monkeypatch, tmp_path):
     def page(ring, path="/"):
         _, body, h = ask(ring, path)

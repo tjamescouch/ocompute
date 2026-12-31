@@ -98,6 +98,28 @@ def _program(g: Graph, dialect: str) -> dict | None:
 class _Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
+    def __init__(self, *a):
+        self.open: set[socket.socket] = set()
+        super().__init__(*a)
+
+    def process_request(self, request, client_address):
+        self.open.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        self.open.discard(request)
+        super().shutdown_request(request)
+
+    def server_close(self):
+        """Also hang up on tabs. A kept-alive connection would go on being
+        answered by this ring after another one took over its address."""
+        super().server_close()
+        for s in list(self.open):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # it had already gone
+
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], OSError):  # a tab closing is not an error
             super().handle_error(request, client_address)
