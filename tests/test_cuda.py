@@ -132,6 +132,17 @@ def test_the_pool_keeps_only_so_much(card):
         assert fake_cupy._pool.kept == left
 
 
+@pytest.mark.parametrize("shape,axes", [((700,), (0,)), ((700, 1), (0,)), ((3, 700), (1,)), ((700, 3), (0,)), ((2, 300, 64), (1,)), ((2, 64, 300), (2,)), ((5, 7, 11, 3), (0, 2)), ((5, 7, 11, 3), (1, 3))])
+def test_sums_cut_up_many_times_over(card, monkeypatch, shape, axes):
+    b, _ = card
+    monkeypatch.setattr(codegen, "CHUNK", 2)
+    monkeypatch.setattr(codegen.DIALECTS["cuda"], "fan", 4)
+    x = np.random.default_rng(6).integers(-(2**31), 2**31, shape).astype(np.int32)
+    g, _ = oc.trace(lambda a: (a.sum(axes), a.max(axes), oc.cast(a, oc.gf(65521)).sum(axes)), [(oc.i32, shape)])
+    for got, want in zip(b.execute(b.compile(g), [x]).outputs, evaluate(g, [x])):
+        np.testing.assert_array_equal(got, want)
+
+
 def test_only_float_sums_may_fuse(card, monkeypatch):
     b, _ = card
     seen = []

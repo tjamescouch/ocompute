@@ -55,8 +55,11 @@ def run_program(p: Program, inputs, alloc, call, after=None) -> list:
                     for a, b in s.swaps:
                         env[a], env[b] = env[b], env[a]
 
-    walk(p.steps)
-    return [env[b] for b, _ in p.outputs]
+    try:
+        walk(p.steps)
+        return [env[b] for b, _ in p.outputs]
+    finally:
+        env.clear()  # `walk` holds itself, and so would hold every buffer until Python next looked for cycles
 
 
 def _unfreed(g: Graph) -> int:

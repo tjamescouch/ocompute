@@ -1,5 +1,6 @@
 """The memory guard, tried with small limits. Nothing here fills the machine."""
 import contextlib
+import gc
 import os
 import subprocess
 import sys
@@ -15,9 +16,10 @@ from test_runtime import Toy
 import ocompute as oc
 from ocompute import guard, memory
 from ocompute.backends.base import RawResult, host_telemetry
-from ocompute.backends.cpu import CpuBackend
+from ocompute.backends.cpu import CpuBackend, run_program
 from ocompute.backends.metal import MetalBackend
 from ocompute.backends.oracle import OracleBackend
+from ocompute.codegen import lower
 from ocompute.memory import MemoryShort, Trend
 from ocompute.runtime import Runtime
 
@@ -192,6 +194,32 @@ def test_a_run_that_finished_keeps_its_answer(monkeypatch):
     monkeypatch.setattr(memory.Trend, "verdict", lambda *a: "late")
     with memory.watch():
         time.sleep(0.1)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_graphics_program_lets_its_buffers_go_at_once(fails):
+    """Metal and CUDA are walked by `run_program`. Python may not look for cycles for a long time."""
+    p, made = lower(big(64, 3)[0], "cuda"), []
+
+    def alloc(b, data):
+        x = np.zeros(b.size, b.dtype.storage)
+        made.append(weakref.ref(x))
+        return x
+
+    def call(k, reads, *outs):
+        if fails and len(made) > 5:
+            raise RuntimeError("the card fell off")
+        return outs[0]
+
+    gc.disable()
+    try:
+        with contextlib.suppress(RuntimeError):
+            outs = run_program(p, [np.zeros(64, np.float32)], alloc, call)
+            assert not fails
+            del outs
+        assert len(made) > 5 and not any(x() is not None for x in made)
+    finally:
+        gc.enable()
 
 
 # ---------------------------------------------------------------- Metal's queue

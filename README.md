@@ -50,7 +50,7 @@ random programs over 14 carriers: `f16 f32 f64 i32 i64 u32 u64 u1`, four `GF(p)`
 | FPGA overlay, simulated | random programs in Icarus Verilog; small ones **proved equal for every input** with yosys | works in simulation |
 | FPGA board | the full design driven through its serial pins in simulation | **never run on a board** |
 | Browser ring | random programs in headless Chrome, 3 peers, WebGPU and JavaScript; a tab killed mid-job | works on one machine |
-| CUDA | the emitted CUDA C run on a CPU through a stand-in for CuPy | **never run on an NVIDIA GPU** |
+| CUDA | random programs on a Tesla T4 in Google Colab; a full card, a crashed one, and a heat reading faked as hot | works |
 | LAN node | the worker over a local pipe; the SSH command and address rules | **never run against another machine** |
 | Cluster | worker processes on one machine: one killed mid-job, one hung, one failing, one that forgets its inputs | works on one machine; **never run across a network** |
 | Cloud | budgets, refusals, and teardown when idle, on exit, on a crash and on `kill -9`, with a local worker | **never run against a paid machine** |
@@ -60,14 +60,14 @@ The checks are themselves checked. The tests plant faults (a wrong modulus in th
 an FPGA configuration, a backend that is right only at zero, a Tier-2 build off by one) and fail unless each
 is caught.
 
-Kernel times on an M3 Ultra, second run, including copies to and from the GPU:
+Kernel times once compiled, including copies to and from the GPU. CPU and Metal are an M3 Ultra; CUDA is a Tesla T4 in Google Colab:
 
-| | CPU | Metal |
-|---|---|---|
-| matrix product over GF(2³¹−1), 512² | 15 ms | 1.5 ms |
-| min-plus product, 512², `f32` | 12 ms | 0.7 ms |
-| Game of Life, 2048², 64 steps, bit-packed | 11 ms | 2.0 ms |
-| sum of squares, 8M `f32` | 0.7 ms | 3.7 ms |
+| | CPU | Metal | CUDA |
+|---|---|---|---|
+| matrix product over GF(2³¹−1), 512² | 15 ms | 1.5 ms | 1.2 ms |
+| min-plus product, 512², `f32` | 12 ms | 0.7 ms | 1.4 ms |
+| Game of Life, 2048², 64 steps, bit-packed | 11 ms | 2.0 ms | 1.0 ms |
+| sum of squares, 8M `f32` | 0.7 ms | 3.7 ms | 9.6 ms |
 
 ## Install
 
@@ -76,8 +76,9 @@ pip install "ocompute[metal] @ git+https://github.com/tjamescouch/ocompute"
 ```
 
 Only numpy is required. Everything else is found at run time, and a missing tool disables only its own
-target: `clang` for CPU kernels (else numpy), MLX for Metal, CuPy for CUDA, `iverilog` and `yosys` for the
-FPGA, Chrome for a ring, `sel2metal` on `PATH` or in `$SEL2METAL`.
+target: `clang` for CPU kernels (else numpy), MLX for Metal, CuPy for CUDA (`ocompute[cuda]` installs it with
+NVIDIA's compiler, for CUDA 12), `iverilog` and `yosys` for the FPGA, Chrome for a ring, `sel2metal` on `PATH`
+or in `$SEL2METAL`.
 
 ## More
 

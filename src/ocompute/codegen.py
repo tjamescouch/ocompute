@@ -162,7 +162,9 @@ typedef unsigned int uint; typedef uint64_t ulong; typedef unsigned char uchar;
 """ + _C_RUNTIME
     nested = True  # a kernel is a loop over rows, not one flat index
     many = True  # a kernel may have more than one output
-    fan = 0  # the most terms that one thread adds up; 0: about as many as there are such threads
+    # The most terms that one thread adds up, taken from all along the sum, so that threads which run
+    # together read what lies together. 0: neighbouring terms, about as many as there are such threads.
+    fan = 0
     fn = "static inline "
     mathfn = {"f32": "{}f({})", "f64": "{}({})", "f16": "(_Float16){}f((float)({}))"}
 
@@ -236,8 +238,8 @@ typedef unsigned int uint; typedef uint64_t ulong; typedef unsigned char uchar;
             return f"oc_{op}f({x})"
         return self.mathfn[d.name].format(op, x)
 
-    def forloop(self, v, lo, hi):
-        return f"for ({self.index_t} {v} = {lo}; {v} < {hi}; ++{v}) {{"
+    def forloop(self, v, lo, hi, by=1):
+        return f"for ({self.index_t} {v} = {lo}; {v} < {hi}; {f'{v} += {by}{self.index_suffix}' if by > 1 else f'++{v}'}) {{"
 
     def kernel(self, name, reads: list[DType], outs: list[DType], size, body, relaxed, lanes=1) -> str:
         # `restrict` counts on parameters only, so the work is in a function of its own.
@@ -928,23 +930,24 @@ class _Lowering:
         self.place[n.hash] = out = self.guard(build, [n])
         return out
 
-    def combine(self, b: _Body, n: Node, op: str, first: list, rest, lo, hi) -> list[str]:
-        """Fold `rest(i)` for i in (lo, hi) onto `first`, seeded by a real term
+    def combine(self, b: _Body, n: Node, op: str, first: list, rest, lo, hi, by=1) -> list[str]:
+        """Fold `rest(i)` for i in range(lo, hi, by) onto `first`, seeded by a real term
         so that no carrier needs an identity element. Several folds share one loop."""
         D, d = self.D, n.dtype
         accs, r = [b.fresh("a") for _ in first], b.fresh("r")
+        loop = D.forloop(r, lo, hi, by) if by > 1 else D.forloop(r, lo, hi)
         if d.kind == "gf" and op == "add" and D.name in ("c", "metal", "cuda"):
             # Under 2^32 terms below 2^31 each: no reduction until the end.
             for acc, x in zip(accs, first):
                 b.emit(f"{D.uwide} {acc} = {x};")
-            b.open(D.forloop(r, lo, hi))
+            b.open(loop)
             for acc, x in zip(accs, rest(r)):
                 b.emit(f"{acc} += {x};")
             b.close()
             return [f"(uint)({acc} % {d.param}u)" for acc in accs]
         for acc, x in zip(accs, first):
             b.emit(D.var(D.type(d), acc, x))
-        b.open(D.forloop(r, lo, hi))
+        b.open(loop)
         for acc, x in zip(accs, rest(r)):
             b.emit(f"{acc} = {b.scalar(op, d, d, [acc, x])};")
         b.close()
@@ -959,12 +962,15 @@ class _Lowering:
 
     @staticmethod
     def span(b: _Body, c, L: int, R: int) -> tuple:
-        """The first term of chunk `c`, L terms long, of R; and where it ends."""
+        """Chunk `c` of R terms, at most L of them: the first, the end and the step."""
+        if b.D.fan and L < R:
+            C = -(-R // L)
+            return c, b.s(R), C
         lo, hi = b.imul(c, L), b.s(R)
         if L < R:
             end = b.iadd(lo, L)
             hi = b.bind(b.D.index_t, b.D.cond(f"{b.s(end)} < {b.s(R)}", b.s(end), b.s(R)), "i")
-        return lo, hi
+        return lo, hi, 1
 
     def reduce(self, n: Node):
         a, axes, op, D = n.args[0], n.attr("axes"), n.attr("reducer"), self.D
@@ -980,11 +986,12 @@ class _Lowering:
         M = n.shape[0] if D.many and n.ndim > 1 and 2 <= n.shape[0] <= 4 and n.size >= 64 * n.shape[0] else 1
         shape = n.shape[1:] if M > 1 else n.shape
         size = n.size // M
+        across = D.fan and a.ndim - 1 not in axes  # threads side by side take different sums, not parts of one
 
         def build():
-            b = _Body(self, (size, C) if C > 1 else shape)
+            b = _Body(self, ((C, size) if across else (size, C)) if C > 1 else shape)
             if C > 1:
-                o, c = b.root_idx if size > 1 else (0, b.root_idx[1])
+                o, c = b.root_idx[::-1] if across else b.root_idx if size > 1 else (0, b.root_idx[1])
                 oidx = b.unflatten(o, shape)
             else:
                 oidx, c = b.root_idx, 0
@@ -1000,20 +1007,26 @@ class _Lowering:
                     vals.append(b.value(a, tuple(full)))
                 return vals
 
-            lo, hi = self.span(b, c, L, R)
-            v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, 1)), hi)
+            lo, hi, by = self.span(b, c, L, R)
+            v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, by)), hi, by)
             return b, (n.dtype, size * C, v[0], relaxed, [(n.dtype, x) for x in v[1:]], M, a.size)
 
         part = self.guard(build, [a])
         while C > 1:  # fold what the chunks came to, in chunks again if there are many
             R, L = C, D.fan if D.fan and C > 2 * D.fan else C
             C = -(-R // L)
-            b = _Body(self, (n.size, C) if C > 1 else (n.size,))
-            o, c = b.root_idx if C > 1 else (b.root_idx[0], 0)
-            base, (lo, hi) = b.imul(o, R), self.span(b, c, L, R)
+            if across:
+                b = _Body(self, (M, C, size))
+                m, c, o = b.root_idx
+                base, apart = b.iadd(b.imul(m, R * size), o), size
+            else:
+                b = _Body(self, (n.size, C) if C > 1 else (n.size,))
+                o, c = b.root_idx if C > 1 else (b.root_idx[0], 0)
+                base, apart = b.imul(o, R), 1
+            lo, hi, by = self.span(b, c, L, R)
             name = b.buffer(part)
-            at = lambda r: [b.bind(D.type(n.dtype), D.load(n.dtype, name, b.s(b.iadd(base, r))))]  # noqa: E731, B023
-            v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, 1)), hi)[0]
+            at = lambda r: [b.bind(D.type(n.dtype), D.load(n.dtype, name, b.s(b.iadd(base, b.imul(r, apart)))))]  # noqa: E731, B023
+            v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, by)), hi, by)[0]
             part = self.add(b, n.dtype, n.size * C, v, relaxed)
         self.place[n.hash] = part
 
