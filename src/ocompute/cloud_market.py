@@ -129,7 +129,7 @@ class MarketJob:
 class ComputeShareExchange:
     """Thread-safe escrow ledger, thermal-aware host scheduler, and witness verifier."""
 
-    PLATFORM_ACCOUNT = "softscape_treasury"
+    PLATFORM_ACCOUNT = "thoughtscape_treasury"
 
     def __init__(self, fee_bps: int = 1000, lease_ttl_sec: float = 30.0) -> None:
         if not (0 <= fee_bps <= 5000):
