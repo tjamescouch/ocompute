@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from .. import wire
+from .. import memory, wire
 from ..cluster import Tally, cut
 from ..ir import Graph
 from .base import PROTOCOL, Artifact, Backend, BackendError, RawResult, Telemetry
@@ -216,7 +216,8 @@ def local_workers(n: int, threads: int | None = None, target: str | None = "cpu"
     if n < 1:
         raise ValueError("local_workers needs at least one worker")
     src = str(pathlib.Path(__file__).resolve().parents[2])
-    env = {"OCOMPUTE_THREADS": str(threads or max(1, (os.cpu_count() or 1) // n)), "PYTHONPATH": os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")]))}
+    env = {"OCOMPUTE_THREADS": str(threads or max(1, (os.cpu_count() or 1) // n)), "PYTHONPATH": os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")])),
+           "OCOMPUTE_MEMORY": str(max(1, memory.limit() // n))}  # together they get what one process would
     made = [RemoteBackend(f"local-{i}", [sys.executable, "-m", "ocompute.worker"], target=target, env=env) for i in range(n)]
     for b in made:
         b.local, b.host = True, "local"  # they share this machine's heat

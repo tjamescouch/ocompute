@@ -14,7 +14,7 @@ import sys
 import time
 from dataclasses import asdict
 
-from . import thermal, wire
+from . import memory, thermal, wire
 from .backends.base import PROTOCOL, BackendError, host_telemetry
 from .cluster import digest, run_tiles
 from .ir import Graph, IRError
@@ -114,7 +114,7 @@ def _tiles(head: dict, arrays: list, rt: Runtime, store: Store) -> tuple[dict, l
 
 
 def serve(fin, fout, rt: Runtime) -> None:
-    store = Store(STORE_BYTES)
+    store = Store(min(STORE_BYTES, memory.limit() // 4))
 
     def reply(head: dict, arrays=()):
         heat, source = thermal.level()

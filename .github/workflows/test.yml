@@ -10,11 +10,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, name: core, tests: tests/test_ir.py tests/test_runtime.py tests/test_sharding.py tests/test_cluster.py tests/test_remote.py tests/test_sel.py tests/test_faults.py tests/test_thermal.py tests/test_jobs.py }
+          - { os: ubuntu-latest, name: core, tests: tests/test_ir.py tests/test_runtime.py tests/test_sharding.py tests/test_cluster.py tests/test_remote.py tests/test_sel.py tests/test_faults.py tests/test_thermal.py tests/test_memory.py tests/test_jobs.py }
           - { os: ubuntu-latest, name: kernels, tests: tests/test_backends.py }
           - { os: ubuntu-latest, name: fpga, tests: tests/test_fpga.py }
           - { os: ubuntu-latest, name: browser, tests: tests/test_browser.py }
-          - { os: macos-latest, name: mac, tests: tests/test_ir.py tests/test_runtime.py tests/test_sharding.py tests/test_cluster.py tests/test_remote.py tests/test_backends.py tests/test_faults.py tests/test_thermal.py tests/test_jobs.py }
+          - { os: macos-latest, name: mac, tests: tests/test_ir.py tests/test_runtime.py tests/test_sharding.py tests/test_cluster.py tests/test_remote.py tests/test_backends.py tests/test_faults.py tests/test_thermal.py tests/test_memory.py tests/test_jobs.py }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15

@@ -57,6 +57,10 @@ class Program:
     steps: list
     outputs: list[tuple[int, tuple[int, ...]]]
 
+    @property
+    def bytes(self) -> int:
+        return sum(b.size * b.dtype.storage.itemsize for b in self.buffers)
+
     def kernels(self):
         def walk(steps):
             for s in steps:

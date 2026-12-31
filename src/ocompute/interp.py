@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from . import memory
 from .ir import SEMIRINGS, DType, Graph, Node
 
 
@@ -148,6 +149,7 @@ def evaluate(g: Graph, inputs: list[np.ndarray]) -> list[np.ndarray]:
     """Inputs and outputs are in storage form (see DType.encode)."""
     env: dict[str, object] = {}
     for n in g.nodes:
+        memory.checkpoint()
         if n.op == "input":
             v = inputs[n.attr("index")]
         elif n.op == "loop":

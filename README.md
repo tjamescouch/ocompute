@@ -104,6 +104,15 @@ host rests between cluster tiles for as long as it worked. A hot one gets no new
 `heat_wait` seconds (600) the job fails instead of running anyway. A single kernel is never interrupted, and a host with no readings is not managed.
 Tested with faked readings only.
 
+**Memory.** A program that will not fit is refused before it allocates. While one runs, its memory is checked ten times a second, GPU buffers
+included, and it is stopped with a `MemoryShort` error if it passes its limit or leaves the machine too little. The limit is half of the machine's
+memory; set `OCOMPUTE_MEMORY=16G` (or `25%`) to change it. A single kernel is never interrupted. Only ocompute's own work is stopped. To put the
+same guard around any script, whatever it uses:
+
+```bash
+python3 -m ocompute.guard --limit 32G -- python3 script.py
+```
+
 **Jobs.** `python3 -m ocompute.mcp` lets an MCP client such as Claude submit jobs: a graph, or an expression like `(a @ b + a).sum(0)` that is parsed
 and never evaluated as Python. `ocompute.jobs.handle` is the same queue for an HTTP server to mount at `/jobs`, behind a bearer key. Jobs live in memory, so a restart loses them.
 
@@ -179,6 +188,7 @@ Version 0.1: names may still change. See [owl/product.md](owl/product.md) for th
   - [data-parallel-sharding](owl/behaviors/data-parallel-sharding.md)
   - [cluster-scheduling](owl/behaviors/cluster-scheduling.md)
   - [browser-ring-execution](owl/behaviors/browser-ring-execution.md)
+  - [memory-management](owl/behaviors/memory-management.md)
   - [thermal-management](owl/behaviors/thermal-management.md)
   - [cross-hardware-verification](owl/behaviors/cross-hardware-verification.md)
 - **Constraints:** [owl/constraints.md](owl/constraints.md)
