@@ -755,6 +755,11 @@ def _short(n: Node) -> bool:
     return n.args[0].size <= 4 * n.size
 
 
+def _gathers(take: Node, n: Node) -> bool:
+    """`n` is only the index of a take from a flat value: read once per element, so computed in place."""
+    return take.args[0].ndim == 1 and take.args[0] is not n and n.op in ELEMENTWISE
+
+
 class _Lowering:
     def __init__(self, D: CLike, buffers: list[Buffer], names: list[int]):
         self.D, self.buffers, self.names = D, buffers, names
@@ -803,7 +808,7 @@ class _Lowering:
                     self.reduce(n)
             elif n.op in ("argmin", "argmax"):
                 self.arg(n)
-            elif n.hash in outs or (n.op not in VIEWS and (shared or any(u.op in ("contract", "loop", "take") for u in us))):
+            elif n.hash in outs or (n.op not in VIEWS and (shared or any(u.op in ("contract", "loop") or (u.op == "take" and not _gathers(u, n)) for u in us))):
                 self.materialize(n)
             elif n.op in VIEWS and any(u.op == "loop" for u in us):
                 self.materialize(n)
