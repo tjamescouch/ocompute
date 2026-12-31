@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from typing import Callable, Optional
 
 Reading = tuple[Optional[int], str]
@@ -296,10 +297,66 @@ def checkpoint() -> None:
         return
     while g.too_hot():
         if time.monotonic() - now > PAUSE_S:
-            from .backends.base import BackendError
-
-            raise BackendError(f"this machine stayed too hot for {PAUSE_S:.3g} s; the work was stopped", retryable=True)
+            raise _gave_up()
         time.sleep(min(0.1, PAUSE_S / 4))
+
+
+def _gave_up() -> Exception:
+    from .backends.base import BackendError
+
+    return BackendError(f"this machine stayed too hot for {PAUSE_S:.3g} s; the work was stopped", retryable=True)
+
+
+class _Run:
+    def __init__(self, tell):
+        self.tell, self.since, self.said = tell, None, 0
+
+
+_runs: set[_Run] = set()
+_guard_r = threading.Lock()
+_watching = False
+
+
+def _look_after_runs():
+    global _watching
+    while True:
+        time.sleep(max(CHECK_S, 0.01))
+        try:
+            hot = governor("local").too_hot()
+        except Exception:  # a sensor must never stop a computation
+            hot = False
+        now = time.monotonic()
+        with _guard_r:
+            if not _runs:
+                _watching = False
+                return
+            for r in _runs:
+                r.since = (r.since or now) if hot else None
+                say = 2 if r.said == 2 or (hot and now - r.since > PAUSE_S) else int(hot)
+                if say != r.said:
+                    r.said = say
+                    r.tell(say)
+
+
+@contextmanager
+def watch(tell: Callable[[int], None]):
+    """For compiled code that cannot call `checkpoint`. While the block runs,
+    `tell(1)` says to pause, `tell(0)` to go on, and `tell(2)` to give up, after
+    which the block ends in the same error as `checkpoint`'s."""
+    global _watching
+    r = _Run(tell)
+    with _guard_r:
+        _runs.add(r)
+        start, _watching = not _watching, True
+    try:
+        if start:  # one thread for all runs; it leaves when it finds none
+            threading.Thread(target=_look_after_runs, name="ocompute-heat-watch", daemon=True).start()
+        yield
+    finally:
+        with _guard_r:
+            _runs.discard(r)
+    if r.said == 2:
+        raise _gave_up()
 
 
 def reset() -> None:

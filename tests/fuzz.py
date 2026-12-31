@@ -28,9 +28,9 @@ def hostile(rng, d, shape):
     return rng.choice([np.nan, np.inf, -np.inf, 0.0, -0.0, 1.0, -2.5, 3.0, top, -top / 2, 1e-3], shape, p=[0.1] * 3 + [0.0875] * 8).astype(d.storage)
 
 
-def random_graph(seed: int, d: ir.DType, size: int = 14):
+def random_graph(seed: int, d: ir.DType, size: int = 14, ns=(1, 2, 3, 5), ms=(1, 4, 6)):
     r = random.Random(seed)
-    n, m = r.choice([1, 2, 3, 5]), r.choice([1, 4, 6])
+    n, m = r.choice(ns), r.choice(ms)
     sig = [(d, (n, m)), (d, (m, n)), (d, (m,)), (d, (n, m))]
 
     def fn(*xs):

@@ -15,13 +15,12 @@ import weakref
 import numpy as np
 
 from .. import swar, thermal
-from ..codegen import Kernel, Program, lower
+from ..codegen import HELD, Kernel, Program, driver, lower
 from ..interp import evaluate
 from ..ir import Graph, f16
 from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry
 
 CC_TIMEOUT = 60
-GRAIN = 1 << 14  # fewer elements than this are not worth a second thread
 
 
 def _reads_counter(steps, counter: int) -> bool:
@@ -84,14 +83,16 @@ class CpuBackend(Backend):
             return Artifact(self.name, g.hash, tier, "cpu-numpy", ("numpy", g))
         packed = swar.packable(g)
         p = lower(swar.rewrite(g) if packed else g, "c")
-        src = p.header + "\n" + "\n".join(k.source for k in p.kernels())
+        run, wide = driver(p, self.workers)
+        src = p.header + "\n" + "\n".join(k.source for k in p.kernels()) + run
         base = os.path.join(self.dir.name, g.hash[:32])
         with open(base + ".c", "w") as f:
             f.write(src)
-        # -ffp-contract=off: one rounding per IR operation, as in the oracle.
+        # -ffp-contract=off: one rounding per IR operation, as in the oracle. The next two give up
+        # only errno and the floating-point exception flags, which nobody reads; no value changes.
         try:
             r = self._cc([self.cc, "-O3", "-mcpu=native" if platform.machine() == "arm64" else "-march=native",
-                          "-fwrapv", "-ffp-contract=off", "-shared", "-fPIC", "-o", base + ".so", base + ".c", "-lm"])
+                          "-fwrapv", "-ffp-contract=off", "-fno-math-errno", "-fno-trapping-math", "-shared", "-fPIC", "-o", base + ".so", base + ".c", "-lm"])
         except subprocess.TimeoutExpired:
             raise BackendError(f"cpu: the C compiler did not finish in {CC_TIMEOUT} s") from None
         if r.returncode:
@@ -99,34 +100,47 @@ class CpuBackend(Backend):
         lib = ctypes.CDLL(base + ".so")
         for end in (".c", ".so"):
             os.unlink(base + end)  # the mapping stays until the library is closed
-        fns = {}
-        for k in p.kernels():
-            fn = getattr(lib, k.name)
-            fn.argtypes, fn.restype = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.c_uint32], None
-            fns[k.name] = fn
+        fn = lib.run
+        fn.argtypes, fn.restype = [ctypes.c_void_p] * 3, None
         p.library = _Library(lib)  # unloaded when the artifact goes
         label = "cpu-swar64-jit" if packed else self.label
-        return Artifact(self.name, g.hash, tier, label, ("c", p, fns, packed), src, time.perf_counter() - t0)
+        return Artifact(self.name, g.hash, tier, label, ("c", p, fn, packed, wide), src, time.perf_counter() - t0)
 
     @staticmethod
     def _cc(cmd):
         return subprocess.run(cmd, capture_output=True, text=True, timeout=CC_TIMEOUT)
 
-    def _call(self, fns):
-        def call(k: Kernel, reads, out):
-            args = (ctypes.c_void_p * (len(reads) + 1))(*[a.ctypes.data for a in reads], out.ctypes.data)
-            fn = fns[k.name]
-            # A kernel that reads far more than it writes is worth splitting too.
-            work = max(k.size, sum(a.size for a in reads))
-            n = min(self.workers, k.size, max(1, work // GRAIN))
-            if n <= 1:
-                fn(args, 0, k.size)
+    def _run(self, p: Program, fn, wide: bool, inputs) -> list[np.ndarray]:
+        """The output buffers, flat. None shares memory with an input, a constant or another."""
+        arrays, mine = [], set()
+        for k, b in enumerate(p.buffers):
+            data = inputs[b.input] if b.input is not None else b.init
+            if data is None:
+                mine.add(k)
+                arrays.append(np.empty(b.size, b.dtype.storage))
             else:
-                cuts = [k.size * i // n for i in range(n + 1)]
-                for f in [self.pool.submit(fn, args, a, b) for a, b in zip(cuts, cuts[1:])]:
-                    f.result()
-            return out
-        return call
+                arrays.append(np.ascontiguousarray(data, b.dtype.storage).reshape(-1))
+        ptrs = np.array([a.ctypes.data for a in arrays], np.uintp)
+        ends, team = np.zeros_like(ptrs), np.zeros(32, np.uint64)
+        args = ptrs.ctypes.data, team.ctypes.data
+        thermal.checkpoint()
+        with thermal.watch(lambda n: team.__setitem__(HELD, n)):
+            self._team(fn, args, ends, wide)
+        where, outs = {a: k for k, a in enumerate(ptrs.tolist())}, []
+        for b, _ in p.outputs:
+            k = where[int(ends[b])]
+            outs.append(arrays[k] if k in mine else arrays[k].copy())
+            mine.discard(k)
+        return outs
+
+    def _team(self, fn, args, ends, wide: bool):
+        helpers = [self.pool.submit(fn, *args, None) for _ in range(self.workers - 1)] if wide else []
+        try:
+            fn(*args, ends.ctypes.data)
+        finally:  # one that has not started is not needed; one that has still reads these arrays
+            for h in helpers:
+                if not h.cancel():
+                    h.result()
 
     def execute(self, art: Artifact, inputs) -> RawResult:
         kind, *rest = art.payload
@@ -135,17 +149,10 @@ class CpuBackend(Backend):
             outs = evaluate(rest[0], inputs)
             prec = rest[0].precision
         else:
-            p, fns, packed = rest
+            p, fn, packed, wide = rest
             if packed:
                 inputs = [swar.pack(a) for a in inputs]
-
-            def alloc(b, data):
-                if data is None:
-                    return np.empty(b.size, b.dtype.storage)
-                return np.ascontiguousarray(data, b.dtype.storage).reshape(-1)
-
-            outs = run_program(p, inputs, alloc, self._call(fns))
-            outs = [np.array(o).reshape(s) for o, (_, s) in zip(outs, p.outputs)]
+            outs = [o.reshape(s) for o, (_, s) in zip(self._run(p, fn, wide, inputs), p.outputs)]
             if packed:
                 outs = [swar.unpack(o) for o in outs]
             prec = "native"

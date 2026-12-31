@@ -11,6 +11,7 @@ import functools
 import hashlib
 import json
 import math
+import os
 import threading
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -84,7 +85,7 @@ class DType:
             info = np.iinfo(self.storage)
             if a.size and (int(a.min()) < info.min or int(a.max()) > info.max):
                 raise IRError(f"input does not fit in {self}")
-        return a.astype(self.storage)
+        return _copy(a) if a.dtype == self.storage and a.nbytes >= 1 << 22 else a.astype(self.storage)
 
     def holds(self, a: np.ndarray) -> bool:
         """Whether every storage word in `a` is a value of this carrier."""
@@ -109,6 +110,21 @@ class DType:
 f16, f32, f64 = (DType("float", b) for b in (16, 32, 64))
 i32, i64, u32, u64 = DType("int", 32), DType("int", 64), DType("uint", 32), DType("uint", 64)
 u1 = DType("bool", 1)
+
+
+def _copy(a: np.ndarray) -> np.ndarray:
+    """`a.copy()` by several threads: most of the time goes on touching new pages."""
+    a = np.ascontiguousarray(a)
+    out, k = np.empty_like(a), min(4, os.cpu_count() or 1)
+    x, y = a.reshape(-1), out.reshape(-1)
+    cuts = [x.size * i // k for i in range(k + 1)]
+    ts = [threading.Thread(target=np.copyto, args=(y[i:j], x[i:j])) for i, j in zip(cuts[1:], cuts[2:])]
+    for t in ts:
+        t.start()
+    np.copyto(y[:cuts[1]], x[:cuts[1]])
+    for t in ts:
+        t.join()
+    return out
 
 
 def _is_prime(n: int) -> bool:
@@ -227,7 +243,7 @@ class Node:
         h = hashlib.sha256()
         h.update(repr((self.op, self.dtype.name, self.shape, self.attrs)).encode())
         if self.data is not None:
-            h.update(self.data.tobytes())
+            h.update(np.ascontiguousarray(self.data))
         if self.body is not None:
             h.update(self.body.hash.encode())
         for a in self.args:
@@ -320,6 +336,9 @@ def const(value, dtype: DType | None = None) -> Node:
     a = np.asarray(value)
     dtype = dtype or infer_dtype(a)
     data = np.ascontiguousarray(dtype.encode(a)).reshape(a.shape)
+    if a.size > 4096 and (words := data.reshape(-1).view(f"u{data.itemsize}")).max() == words.min():
+        # One word throughout: nothing to hash, store or load.
+        return broadcast(_mk("const", (), dtype, (), data=data.reshape(-1)[:1].reshape(()).copy()), a.shape)
     return _mk("const", (), dtype, a.shape, data=data)
 
 

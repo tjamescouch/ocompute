@@ -8,7 +8,7 @@ Keeping each machine from overheating under ocompute's own work, without the cal
 3. [backends](../components/backends.md) carry the level in telemetry, and a worker puts it in every reply.
 4. A machine's governor lets it work freely when calm, makes it rest as long as it worked when warm, and gives it nothing when hot until it is calm again.
 5. [fabric-router](../components/fabric-router.md) passes over a hot target. If no other target can run the stage it waits, up to `heat_wait` seconds (600 unless told otherwise).
-6. A program already running looks between kernels, at most twice a second, and waits there while its machine is hot. The answer does not change.
+6. A program already running looks at most twice a second and waits between kernels while its machine is hot. Compiled CPU code is told to pause from outside, and its threads sleep before their next piece of work, at most 256 turns of a loop later. The answer does not change.
 
 ## Failure Modes
 - **Nothing reports heat:** The level is unknown, and the source says that heat is not managed. It is never reported as calm.
