@@ -32,6 +32,7 @@ class Telemetry:
     mem_free: int = 1 << 62
     disk_free: int = 1 << 62
     throttled: bool = False
+    busy: str = ""  # what it is doing instead of answering
 
 
 @dataclass

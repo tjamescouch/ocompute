@@ -351,7 +351,11 @@ fn gf_inv(a0 : u32, p : u32) -> u32 {
         return f"{int(v)}u"
 
     def math(self, op, d, x):
-        return f"tanh(clamp({x}, -20.0, 20.0))" if op == "tanh" else f"{op}({x})"
+        return f"oc_tanh({x})" if op == "tanh" else f"{op}({x})"
+
+    # Browsers may work out tanh from exp, which loses its digits near zero. Cephes' polynomial keeps them.
+    TANH = ("fn oc_tanh(x: f32) -> f32 {\n  let z = x * x;\n  let p = ((((-5.70498872745e-3 * z + 2.06390887954e-2) * z - 5.37397155531e-2) * z + 1.33314422036e-1) * z"
+            " - 3.33332819422e-1) * z * x + x;\n  return select(tanh(clamp(x, -20.0, 20.0)), p, abs(x) < 0.625);\n}\n")
 
     def forloop(self, v, lo, hi):
         return f"for (var {v} : u32 = {lo}; {v} < {hi}; {v}++) {{"
@@ -359,6 +363,7 @@ fn gf_inv(a0 : u32, p : u32) -> u32 {
     def kernel(self, name, reads, out, size, body, relaxed):
         gx = min(max(1, -(-size // 64)), 65535)
         b = "".join(f"@group(0) @binding({i}) var<storage, read> b{i} : array<{self.storage(d)}>;\n" for i, d in enumerate(reads))
+        b += self.TANH if "oc_tanh(" in body else ""
         return (f"{b}@group(0) @binding({len(reads)}) var<storage, read_write> out : array<{self.storage(out)}>;\n"
                 f"@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) id : vec3<u32>) {{\n"
                 f"  let gid = id.y * {gx * 64}u + id.x;\n  if (gid >= {size}u) {{ return; }}\n{body}}}\n")

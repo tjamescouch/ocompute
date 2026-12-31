@@ -131,6 +131,8 @@ class Router:
 
     def unhealthy(self, b: Backend, t: Telemetry, g: Graph) -> str | None:
         L = self.limits
+        if t.busy:
+            return t.busy
         if t.throttled:
             return "thermally throttled"
         if t.load > L.max_load:

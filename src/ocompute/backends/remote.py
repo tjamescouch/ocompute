@@ -4,6 +4,7 @@ Both speak to `python3 -m ocompute.worker` through a child process's pipes.
 """
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -22,6 +23,9 @@ from ..cluster import Tally, cut
 from ..ir import Graph
 from .base import Artifact, Backend, BackendError, RawResult, Telemetry
 
+BUSY_S = 0.5  # how long a probe waits for the line to a worker
+GRACE_S = 30.0  # what a worker gets to finish a lease that its job no longer needs; it may be compiling
+
 
 class _Pipe:
     """A worker behind a command. One request at a time, each with a deadline."""
@@ -32,6 +36,7 @@ class _Pipe:
         self.proc: subprocess.Popen | None = None
         self.answers: queue.Queue = queue.Queue()
         self.err = None
+        self.over = None  # says whether the job behind the current request has ended
 
     def open(self):
         if self.proc and self.proc.poll() is None:
@@ -55,9 +60,19 @@ class _Pipe:
             answers.put(e)
         answers.put(None)
 
+    @contextlib.contextmanager
+    def serving(self, over):
+        self.over = over
+        try:
+            yield
+        finally:
+            self.over = None
+
     def ask(self, head: dict, arrays=(), timeout: float = 60.0):
+        """The worker's answer. Once `self.over()` says that nobody needs it, a worker
+        that stays silent for `GRACE_S` more is taken to be hung, and stopped."""
         self.open()
-        end = time.monotonic() + timeout
+        over, end = self.over, time.monotonic() + timeout
         failed = []
 
         def send():  # a stalled link must not hold the caller past its deadline
@@ -67,11 +82,18 @@ class _Pipe:
                 failed.append(e)
 
         threading.Thread(target=send, daemon=True).start()
-        try:
-            got = self.answers.get(timeout=max(0.01, end - time.monotonic()))
-        except queue.Empty:
-            self.close()
-            raise BackendError(f"the worker did not answer in {timeout:.3g} s", retryable=True) from None
+        idle = False
+        while True:
+            left = max(0.01, end - time.monotonic())
+            try:
+                got = self.answers.get(timeout=left if idle or over is None else min(left, 0.25))
+                break
+            except queue.Empty:
+                if time.monotonic() >= end:
+                    self.close()
+                    raise BackendError("the worker was still silent after its job had ended" if idle else f"the worker did not answer in {timeout:.3g} s", retryable=True) from None
+            if not idle and over is not None and over():
+                idle, end = True, min(end, time.monotonic() + GRACE_S)
         if got is None or isinstance(got, Exception):
             said = self.said()
             self.close()
@@ -108,10 +130,16 @@ class RemoteBackend(Backend):
         self.name = self.label = name
         self.pipe, self.timeout, self.target = _Pipe(command, env), timeout, target
         self._seen: tuple[float, Telemetry] | None = None
+        self._busy_until = 0.0
         self.protocol = 0  # what the worker said it speaks
 
     def probe(self) -> Telemetry:
-        with self.lock:
+        # Leases are short, so a line held for longer is a long run or a hung worker.
+        # Neither may hold up a caller who could go elsewhere.
+        if not self.lock.acquire(timeout=0.0 if time.monotonic() < self._busy_until else BUSY_S):
+            self._busy_until = time.monotonic() + 1
+            return Telemetry(True, device=self.name, busy="busy with another run, or hung")
+        try:
             if self._seen and time.monotonic() - self._seen[0] < 5:
                 return self._seen[1]
             try:
@@ -122,6 +150,8 @@ class RemoteBackend(Backend):
                 t = Telemetry(False, f"no worker: {e}")
             self._seen = (time.monotonic(), t)
             return t
+        finally:
+            self.lock.release()
 
     def compile(self, g: Graph, tier: int = 1) -> Artifact:
         return Artifact(self.name, g.hash, tier, self.label, g, g.to_json())  # compiled, and cached, on the far side
@@ -137,12 +167,14 @@ class RemoteBackend(Backend):
         c = {"remote_wall_s": round(h["wall_s"], 6), **h["counters"]}
         return RawResult(outs, h["kernel_s"], f"{self.name}: {h['device']}", h["precision"], c, h["notes"], f"{self.name}/{h['label']}")
 
-    def run_lease(self, graphs: dict[int, Graph], axes, arrays, start: int, stop: int, widths, folds, name, tile: int) -> tuple[list, dict[str, Tally]]:
+    def run_lease(self, graphs: dict[int, Graph], axes, arrays, start: int, stop: int, widths, folds, name, tile: int, over=None) -> tuple[list, dict[str, Tally]]:
         """Tiles of one lease in one round trip. A graph, and an input that every
         tile reads whole, goes over the link once and is then known by its hash."""
         if self.protocol < 2:
             raise BackendError(f"{self.name} runs an older worker that takes no leases; update ocompute there")
-        with self.lock:
+        with self.lock, self.pipe.serving(over):
+            if over is not None and over():  # while this waited for the line
+                raise BackendError(f"{self.name}: the job ended first", retryable=True)
             self.pipe.open()
             for again in (False, True):
                 known = set() if again else self.pipe.has

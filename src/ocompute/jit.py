@@ -111,10 +111,10 @@ class Jit:
         self.log.append(f"tier 2 of {g.hash[:12]} matched tier 1 on {rounds} vector sets; promoted")
         return True
 
-    def quarantine(self, stage: str, target: str, by: str, blame: bool) -> str:
+    def quarantine(self, stage: str, target: str, by: str, blame: bool, program: str = "") -> str:
         """Act on a wrong answer. Tier 2 goes back to Tier 1. Otherwise, if
-        `blame`, the target may not run this program again; if it is unclear
-        who was wrong, every later answer says so."""
+        `blame`, the target may not run this stage again, nor any other part of
+        `program`; if it is unclear who was wrong, every later answer says so."""
         key, short = (stage, target), stage[:12]
         with self.guard:
             found = [e for k, e in self.entries.items() if k[:2] == key]
@@ -127,6 +127,8 @@ class Jit:
                     return msg
         if blame:
             msg = self.wrong[key] = f"{target} disagreed with {by} on program {short}, so it is quarantined there"
+            if program:
+                self.wrong[program, target] = msg
             with self.guard:
                 for k in [k for k in self.entries if k[:2] == key]:
                     del self.entries[k]
