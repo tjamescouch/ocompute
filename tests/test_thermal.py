@@ -410,3 +410,18 @@ def test_a_target_rated_hopeless_is_a_last_resort(boxes):
     b.hook = lambda: (_ for _ in ()).throw(BackendError("gone"))
     spread(rt)
     assert a.runs
+
+
+def test_a_dominant_target_takes_a_short_exact_job_whole_unless_hot(boxes):
+    rt, a, b = boxes
+    for box, speed in ((a, 1e12), (b, 1e11)):
+        box.latency_s, box.ops_per_s, box.bytes_per_s = 0.0, speed, 1e15
+    x = oc.array(np.arange(1 << 20).reshape(1024, 1024) % 101, oc.gf(101))
+    f = oc.omnijit(lambda x: oc.iterate(lambda t, s: s * s + x, x, 40), via="cluster", rt=rt)
+    missing = rt.register(Box("missing", 1e15))
+    missing.probe = lambda: base.Telemetry(False, "not here")
+    w = f(x)
+    assert (a.runs, b.runs, len(w.provenance)) == (1, 0, 1) and "ran whole" in w.provenance[0].notes[0]
+    a.temp = 2
+    hot = f(x)
+    assert a.runs == 1 and b.runs and np.array_equal(hot.value, w.value)

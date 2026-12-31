@@ -31,6 +31,7 @@ Running one program on many machines that differ in speed, join late, stall or d
 - **A worker has dropped a tensor to save memory:** it says which, and is sent everything again.
 - **A worker older than this protocol:** left out, with a note to update it.
 - **No independent axis, or too little work for two tiles:** the program runs whole on one target, with a note.
+- **A short exact job, and one target with at least 80% of the rated speed:** it runs whole on that target, with a note, and in tiles if that fails. Real-valued jobs are always tiled.
 - **This process stops:** the job is lost. [not-implemented: nothing is written to disk to resume from]
 
 ## Limits

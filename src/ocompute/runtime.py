@@ -17,6 +17,7 @@ from .cluster import Cluster, tile_width
 from .ir import DType, Graph, IRError, ShardSpec, analyze_shards, dtype_of, infer_dtype, trace, wire_name
 from .jit import Jit
 from .router import OffLanError, Placement, Policy, Router, RoutingError, parse_via, whole
+from .thermal import governor
 from .witness import Evidence, Record, Witness, _union, scrub, tips
 
 
@@ -176,6 +177,22 @@ class Runtime:
                 self._specs.popitem(last=False)
         return self._specs[key]
 
+    def _dominant(self, g: Graph, p: Policy, targets: list[Backend]) -> Backend | None:
+        """The one target that would do a short job sooner without help. Exact carriers only:
+        reals are always tiled, so that their bits do not hang on who is here."""
+        if p.targets or p.strict or p.opt("tile") or len(targets) < 2 or not all(d.exact for d in g.dtypes):
+            return None
+        targets = [b for b in targets if not b.local or b.probe().available]  # a missing GPU is rated fast too
+        if not targets:
+            return None
+        speed = {b.name: 1 / max(b.estimate(g), 1e-12) for b in targets}
+        b = max(targets, key=lambda b: speed[b.name])
+        # A job of over a second stays in tiles, so that heat can stop it between them.
+        if speed[b.name] < 0.8 * sum(speed.values()) or speed[b.name] < 1.0 or self.router.forbids(b, g, p):
+            return None
+        t = b.probe()
+        return b if t.available and not self.router.unhealthy(b, t, g) and governor(b.host, None if b.host == "local" else b.heat).ready() else None
+
     def _run_cluster(self, g: Graph, inputs: list[np.ndarray], p: Policy, parents) -> tuple[list[np.ndarray], tuple[Record, ...]]:
         targets = self.router.cluster_targets(p)
         spec = self._spec(g, p.opt("axis"))
@@ -187,6 +204,13 @@ class Runtime:
             pl.notes.insert(0, "no independent axis to spread; ran whole" if spec is None else "too little work to spread; ran whole")
             outs, rec = self._stage(pl, inputs, p, parents)
             return outs, (rec,)
+        if (b := self._dominant(g, p, targets)) is not None:
+            pl = Placement(whole(g), b, [], [f"{b.name} is rated far faster than the rest together; ran whole"])
+            try:
+                outs, rec = self._stage(pl, inputs, p, parents)
+                return outs, (rec,)
+            except BackendError:
+                pass  # the others can still do it
         with cf.ThreadPoolExecutor(1) as side:
             inv = None
             if spec.invariant_graph is not None:
