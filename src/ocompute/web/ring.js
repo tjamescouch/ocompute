@@ -1,86 +1,114 @@
-// One peer of a browser ring. The page's server introduces peers and hands
+// One peer of a browser ring. The page server introduces peers and hands
 // work to the first of them; tensors between peers go over WebRTC only.
-'use strict';
-const VERSION = new URL(document.currentScript.src).search; // so a new page never gets an old worker
+"use strict";
+const VERSION = new URL(document.currentScript.src).search;
 const args = new URLSearchParams(location.hash.slice(1));
-const TOKEN = args.get('room') || '';
-const QUOTA = { bytes: Number(args.get('maxbytes')) || 2 ** 30, invocations: Number(args.get('maxsteps')) || 1e10, ms: Number(args.get('maxms')) || 60000 };
+const TOKEN = args.get("room") || "";
+const QUOTA = { bytes: Number(args.get("maxbytes")) || 2 ** 30, invocations: Number(args.get("maxsteps")) || 1e10, ms: Number(args.get("maxms")) || 60000 };
 const SILENT_MS = 6000, CHUNK = 65536, ARRAYS = { uint8: Uint8Array, uint32: Uint32Array, int32: Int32Array, float32: Float32Array, float64: Float64Array };
-const peers = new Map(); // id -> { pc, data, ctl, last, parts, want, got, queue }
-const kept = new Map(); // `${job}:${stage}` -> frame: this peer's checkpoints
+const peers = new Map();
+const kept = new Map();
 let me = 0, info = {}, cadence = 1, task = null, status = null;
 
-const LINKS = typeof RTCPeerConnection === 'function'; // game consoles' browsers have none
+const LINKS = typeof RTCPeerConnection === "function";
 
 const $ = ui.$;
 const events = [];
-const log = (s) => { events.unshift(`${new Date().toLocaleTimeString()} ${s}`); events.length = Math.min(events.length, 100); $('log').textContent = events.join('\n'); };
-const post = (path, body, raw) => fetch(path, { method: 'POST', headers: { 'X-Ring-Token': TOKEN, 'X-Ring-Peer': String(me) }, body: raw || JSON.stringify(body) });
+const log = (s) => { events.unshift(`${new Date().toLocaleTimeString()} ${s}`); events.length = Math.min(events.length, 100); $("log").textContent = events.join("\n"); };
+const post = (path, body, raw) => fetch(path, { method: "POST", headers: { "X-Ring-Token": TOKEN, "X-Ring-Peer": String(me) }, body: raw || JSON.stringify(body) });
+
+let savedSpeed = 0.7;
+try {
+  const s = Number(localStorage.getItem("ocompute_speed"));
+  if (s > 0) savedSpeed = s;
+} catch (_) {}
+ui.bindSpeedControl($("speed-pill"), savedSpeed, "/api/throttle");
+ui.bindAddDeviceModal({
+  triggers: [$("add-device-btn")],
+  modal: $("add-modal"),
+  closeBtn: $("add-close"),
+  qrBox: $("add-qr"),
+  urlEl: $("add-url"),
+  copyBtn: $("add-copy"),
+  shareUrl: location.href,
+});
+$("this-device-icon").replaceChildren(ui.deviceIcon("laptop"));
 
 // ---- the screen
 
-const seen = { stages: 0, ms: 0, bytes: 0, recent: [] }; // what this tab has done since it joined
-let doing = null; // the stage running here now: { job, stage, stages }
-let ended = false; // out of the ring: the headline says why, and stays
+const seen = { stages: 0, ms: 0, bytes: 0, recent: [] };
+let doing = null;
+let ended = false;
 function say(tone, word, title, about) {
-  $('word').className = `state ${tone}`;
-  if ($('word').textContent !== word) $('word').textContent = word;
-  if ($('state').textContent !== title) $('state').textContent = title; // a live region: speak only changes
-  if ($('about').textContent !== about) $('about').textContent = about;
-  document.title = `${word} · ocompute`;
+  $("word").className = `state ${tone}`;
+  if ($("word").textContent !== word) $("word").textContent = word;
+  if ($("state").textContent !== title) $("state").textContent = title;
+  if ($("about").textContent !== about) $("about").textContent = about;
+  if ($("this-device-state")) {
+    $("this-device-state").className = `state ${tone}`;
+    $("this-device-state").textContent = tone === "busy" ? "Working" : tone === "good" ? "Cool & Ready" : word;
+  }
+  if ($("this-device-icon")) {
+    $("this-device-icon").className = `device-icon ${tone === "busy" ? "working" : "ready"}`;
+  }
+  document.title = `${word} · oCompute`;
 }
 function show() {
   if (ended || !me) return;
   const near = [...peers.keys()].filter(up), all = [me, ...near].sort((a, b) => a - b), n = all.length;
-  if (doing) say('busy', 'Running', `Running stage ${doing.stage + 1} of ${doing.stages}`, `Job ${doing.job}. Keep this tab open until it finishes.`);
-  else if (!LINKS) say('good', 'Ready', 'Ready for work', 'This browser has no WebRTC, so it cannot share a job with other tabs. It takes whole jobs, when no faster tab is open.');
-  else if (n === 1) say('good', 'Ready', 'Ready for work', 'This is the only tab in the ring. It works alone, or open the same address in more tabs to share the load.');
-  else say('good', 'Ready', 'Ready for work', 'Keep this tab open to lend this device to the ring. Close it to leave.');
-  ui.ring($('ring'), all.map((id) => ({ id, me: id === me, busy: id === me && !!doing, title: id === me ? `Tab ${id}, this one` : `Tab ${id}` })), near.map((id) => [me, id]));
-  $('caption').textContent = n === 1 ? `This is tab ${me}` : `This is tab ${me}, linked to ${n - 1} other${n > 2 ? 's' : ''}`;
-  $('nstages').textContent = seen.stages.toLocaleString();
-  $('ntime').textContent = seen.ms ? ui.ms(seen.ms) : '0 ms';
-  $('nbytes').textContent = ui.bytes(seen.bytes);
+  if (doing) say("busy", "Working", "Working on a Task", "Keep this page open while your device helps finish this step.");
+  else if (!LINKS) say("good", "Cool & Ready", "Cool & Ready", "This device is connected and ready to run tasks automatically.");
+  else if (n === 1) say("good", "Cool & Ready", "Cool & Ready", "Keep this page open to lend speed, or add more devices anytime.");
+  else say("good", "Cool & Ready", "Cool & Ready", `Connected with ${n - 1} other ${n === 2 ? "device" : "devices"}. Close anytime to disconnect.`);
+  ui.ring($("ring"), all.map((id) => ({ id, me: id === me, busy: id === me && !!doing, title: id === me ? `Device ${id} (This one)` : `Device ${id}` })), near.map((id) => [me, id]));
+  $("caption").textContent = n === 1 ? `Connected as Device ${me}` : `Device ${me} · Linked with ${n - 1} other${n > 2 ? "s" : ""}`;
+  $("nstages").textContent = seen.stages.toLocaleString();
+  $("ntime").textContent = seen.ms ? ui.ms(seen.ms) : "0 ms";
+  $("nbytes").textContent = ui.bytes(seen.bytes);
 }
 function ran(job, stage, stages, r, bytes) {
   if (!r.error) { seen.stages++; seen.ms += r.ms; seen.bytes += bytes; }
   seen.recent = [{ job, stage, stages, r, bytes }, ...seen.recent].slice(0, 8);
-  $('none').hidden = true;
-  $('recent').hidden = false;
-  $('rows').replaceChildren(...seen.recent.map((x) => ui.el('tr', {}, ui.el('td', {}, String(x.job)), ui.el('td', {}, `${x.stage + 1} of ${x.stages}`),
-    ui.el('td', { title: x.r.error || x.r.note || null }, x.r.error ? ui.el('span', { class: 'state bad' }, 'Failed') : x.r.kind === 'webgpu' ? 'GPU' : 'JavaScript'),
-    ui.el('td', { class: 'r' }, ui.bytes(x.bytes)), ui.el('td', { class: 'r' }, x.r.error ? '' : ui.ms(x.r.ms)))));
+  $("none").hidden = true;
+  $("recent").hidden = false;
+  $("rows").replaceChildren(...seen.recent.map((x) => ui.el("tr", {}, ui.el("td", {}, String(x.job)), ui.el("td", {}, `${x.stage + 1} of ${x.stages}`),
+    ui.el("td", { title: x.r.error || x.r.note || null }, x.r.error ? ui.el("span", { class: "state bad" }, "Stopped") : x.r.kind === "webgpu" ? "GPU" : "JavaScript"),
+    ui.el("td", { class: "r" }, ui.bytes(x.bytes)), ui.el("td", { class: "r" }, x.r.error ? "" : ui.ms(x.r.ms)))));
 }
 function introduce() {
-  $('device').textContent = info.gpu ? info.adapter : 'Processor (no GPU in use)';
-  $('how').textContent = info.gpu ? 'WebGPU, on this device’s graphics processor'
-    : args.get('gpu') === 'off' ? 'JavaScript, because this address turns the GPU off'
-      : window.isSecureContext ? 'JavaScript, which is slower. This browser offers no usable WebGPU.'
-        : 'JavaScript, which is slower. Browsers allow WebGPU only over https or on localhost.';
-  $('speedname').hidden = $('speed').hidden = info.gpu;
-  if (!info.gpu) $('speed').textContent = `About ${ui.ops(info.jsOps)}, measured on joining`;
-  $('facts').hidden = $('figure').hidden = false;
-  $('copy').hidden = !navigator.clipboard;
+  const friendly = ui.friendlyDevice(navigator.userAgent, info.adapter || "");
+  $("this-device-name").textContent = `${friendly.name} (This Device)`;
+  $("this-device-sub").textContent = info.gpu && info.adapter ? info.adapter : friendly.sub;
+  $("this-device-icon").replaceChildren(ui.deviceIcon(friendly.kind));
+
+  $("device").textContent = info.gpu ? info.adapter : "Processor";
+  $("how").textContent = info.gpu ? "WebGPU graphics acceleration"
+    : args.get("gpu") === "off" ? "JavaScript (GPU disabled in URL)"
+      : "JavaScript engine";
+  $("speedname").hidden = $("speed").hidden = info.gpu;
+  if (!info.gpu) $("speed").textContent = `About ${ui.ops(info.jsOps)}`;
+  $("facts").hidden = $("figure").hidden = false;
+  $("copy").hidden = !navigator.clipboard;
 }
 function end(tone, word, title, about) {
   ended = true;
-  $('figure').hidden = $('copy').hidden = true;
-  $('totals').hidden = $('work').hidden = !me; // never got in: nothing to total
+  $("figure").hidden = $("copy").hidden = true;
+  $("totals").hidden = $("work").hidden = !me;
   say(tone, word, title, about);
 }
-// The address never moves, so wait for the server there and load whatever page it has then.
 function reconnect() {
-  end('warn', 'Reconnecting', 'Reconnecting to the ring', 'ocompute has stopped or restarted. This tab rejoins by itself when it is back.');
+  end("warn", "Reconnecting", "Reconnecting…", "Waiting for oCompute. This page reconnects automatically as soon as it is back.");
   setInterval(async () => {
-    try { if ((await fetch('./', { cache: 'no-store' })).ok) location.reload(); } catch { /* not back yet */ }
+    try { if ((await fetch("./", { cache: "no-store" })).ok) location.reload(); } catch { /* not back yet */ }
   }, 2000);
 }
-$('dash').href = `dashboard#room=${encodeURIComponent(TOKEN)}`;
-$('copy').onclick = async () => {
-  try { await navigator.clipboard.writeText(location.href); $('copy').textContent = 'Copied'; } catch { $('copy').textContent = 'Copy the address bar instead'; }
-  setTimeout(() => { $('copy').textContent = 'Copy address for another tab'; }, 2000);
+$("dash").href = `dashboard#room=${encodeURIComponent(TOKEN)}`;
+$("copy").onclick = async () => {
+  const lbl = $("copy-label") || $("copy");
+  try { await navigator.clipboard.writeText(location.href); lbl.textContent = "Link Copied"; } catch { lbl.textContent = "Copy from the address bar"; }
+  setTimeout(() => { lbl.textContent = "Copy Link for Another Device"; }, 2000);
 };
-addEventListener('hashchange', () => location.reload()); // another room
+addEventListener("hashchange", () => location.reload());
 
 // ---- frames: the same format as ocompute/wire.py
 

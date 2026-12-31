@@ -17,6 +17,9 @@ metal = ["mlx>=0.20; sys_platform == 'darwin'"]
 cuda = ["cupy-cuda12x"]
 test = ["pytest>=7"]
 
+[project.scripts]
+ocompute = "ocompute.__main__:main"
+
 [project.urls]
 Source = "https://github.com/tjamescouch/ocompute"
 
