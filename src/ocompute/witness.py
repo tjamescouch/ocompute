@@ -126,7 +126,10 @@ class Witness(Generic[T]):
         """Check against an independent target. See `ocompute.verify`."""
         from .verify import verify
 
-        return verify(self, via, **k)
+        w = verify(self, via, **k)
+        if self.call and (told := getattr(self.call[0], "checked", None)):
+            told(w)
+        return w
 
     # -- reading it
 

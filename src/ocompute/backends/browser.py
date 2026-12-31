@@ -7,10 +7,15 @@ outputs; everything between stages goes straight from tab to tab.
 """
 from __future__ import annotations
 
+import errno
+import hashlib
 import hmac
 import http.server
 import json
+import math
+import os
 import pathlib
+import platform
 import secrets
 import socket
 import ssl
@@ -24,13 +29,48 @@ import numpy as np
 from ..codegen import DIALECTS, Loop, Unsupported, lower
 from ..ir import Graph, node_ops, partition, wire_name
 from ..wire import pack, unpack
+from ..witness import scrub
 from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry
 
 WEB = pathlib.Path(__file__).resolve().parent.parent / "web"
-FILES = {"/": ("ring.html", "text/html"), "/ring.js": ("ring.js", "text/javascript"), "/worker.js": ("worker.js", "text/javascript")}
-PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; worker-src 'self'"
+FILES = {"/": ("ring.html", "text/html; charset=utf-8"), "/dashboard": ("dashboard.html", "text/html; charset=utf-8"),
+         **{f"/{n}": (n, "text/javascript") for n in ("ring.js", "dashboard.js", "ui.js", "worker.js")}, "/ui.css": ("ui.css", "text/css")}
+PORT = 7117  # where `browser_ring()` always listens, so its address can be kept
+ROOM = pathlib.Path("~/.config/ocompute/room").expanduser()
+PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'"
 WORKER_CSP = "default-src 'none'; script-src 'unsafe-eval'"  # kernels run here, and can reach nothing
 GONE_S = 8.0
+MAX_JOB = 1 << 30
+
+
+def _pages() -> dict[str, tuple[bytes, str, str]]:
+    """Every page, read once. HTML names its scripts by the hash of all of
+    them, so no cache anywhere can pair an old script with a new page."""
+    raw = {path: ((WEB / name).read_bytes(), name, kind) for path, (name, kind) in FILES.items()}
+    v = hashlib.sha256(b"".join(body for body, _, _ in raw.values())).hexdigest()[:12]
+    return {path: (body.replace(b"?v=0", b"?v=" + v.encode()) if kind.startswith("text/html") else body, name, kind) for path, (body, name, kind) in raw.items()}
+
+
+def saved_room(path: pathlib.Path = ROOM) -> str:
+    """This machine's room key, made on first use and readable only by its owner."""
+    for _ in range(100):
+        try:
+            if len(key := path.read_text().strip()) >= 20:
+                return key
+        except FileNotFoundError:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".room-{secrets.token_hex(4)}")
+            try:
+                tmp.touch(0o600)
+                tmp.write_text(secrets.token_urlsafe(18) + "\n")
+                os.link(tmp, path)  # whole or not at all, and never over another process's key
+            except FileExistsError:
+                pass
+            finally:
+                tmp.unlink(missing_ok=True)
+            continue
+        break
+    raise BackendError(f"browser-ring: {path} holds no usable room key; delete it to make a new one")
 
 
 def _program(g: Graph, dialect: str) -> dict | None:
@@ -58,6 +98,28 @@ def _program(g: Graph, dialect: str) -> dict | None:
 class _Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
+    def __init__(self, *a):
+        self.open: set[socket.socket] = set()
+        super().__init__(*a)
+
+    def process_request(self, request, client_address):
+        self.open.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        self.open.discard(request)
+        super().shutdown_request(request)
+
+    def server_close(self):
+        """Also hang up on tabs. A kept-alive connection would go on being
+        answered by this ring after another one took over its address."""
+        super().server_close()
+        for s in list(self.open):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # it had already gone
+
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], OSError):  # a tab closing is not an error
             super().handle_error(request, client_address)
@@ -66,6 +128,7 @@ class _Server(http.server.ThreadingHTTPServer):
 class _Peer:
     def __init__(self, info: dict):
         self.info, self.seen, self.links, self.cadence = info, time.monotonic(), [], 1.0
+        self.joined, self.stages, self.busy_ms = self.seen, 0, 0.0
         self.signals: list[dict] = []
         self.jobs: list[int] = []
         self.rate = (30.0 if info.get("gpu") else 1.0) * float(info.get("jsOps") or 1e8)  # ops/s, until measured
@@ -90,20 +153,33 @@ class BrowserRing(Backend):
         self.url = ""
         self.status: dict | None = None  # {job, stage, peer}: what the ring is doing
         self.biggest_signal = 0
+        self.boot = secrets.token_hex(8)  # tells an open page that the server behind its address is a new one
+        self.watched = None  # the Runtime whose targets and jobs the dashboard shows
+        self._targets: list[dict] = []
+        self._probed, self._probing = -math.inf, False
 
     # -- the server
 
-    def serve(self, host: str = "127.0.0.1", port: int = 0, cert: str | None = None, key: str | None = None) -> str:
+    def serve(self, host: str = "127.0.0.1", port: int = 0, cert: str | None = None, key: str | None = None, room: str | None = None) -> str:
         """Start the ring's server and return the address peers open.
 
         Other machines need `host` set to this one's LAN address. Browsers
         offer WebGPU only over https or on localhost, so give `cert` and `key`
-        then, or those peers compute in JavaScript.
+        then, or those peers compute in JavaScript. With `port` and `room` both
+        given, the address is the same every time; a taken port is an error,
+        never a reason to move.
         """
         with self.cv:
             if self.httpd:
                 return self.url
-            self.httpd = _Server((host, port), self._handler())
+            self.pages = _pages()
+            try:
+                self.httpd = _Server((host, port), self._handler())
+            except OSError as e:
+                if e.errno != errno.EADDRINUSE:
+                    raise
+                raise BackendError(f"browser-ring: port {port} is in use, probably by another ring. Stop that one, or pass port= to run this one at a different address") from None
+            self.token, self.started = room or self.token, time.monotonic()
             if cert:
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ctx.load_cert_chain(cert, key)
@@ -143,11 +219,45 @@ class BrowserRing(Backend):
                 h = self.headers.get("X-Ring-Peer", "0")
                 return int(h) if h.isdigit() else 0
 
+            def jobs_api(self, path):
+                """Hand /jobs to `ocompute.jobs`, which checks the key itself. True if it was ours to answer."""
+                if path != "/jobs" and not path.startswith("/jobs/"):
+                    return False
+                size, self.close_connection = int(self.headers.get("Content-Length") or 0), True
+                if self.headers.get("Host") not in ring.hosts:
+                    self.reply(403)
+                    return True
+                try:
+                    from ..jobs import handle
+                except ImportError:
+                    self.reply(404)
+                    return True
+                # A stranger's body is never read into memory.
+                known = hmac.compare_digest(self.headers.get("Authorization", "").rpartition(" ")[2].encode(), ring.token.encode())
+                if known and size > MAX_JOB:
+                    self.reply(413)
+                    return True
+                code, headers, body = handle(self.command, self.path, self.headers, self.rfile.read(size) if known else b"", ring.token)
+                self.send_response(code)
+                for k, v in {**dict(headers), "Content-Length": str(len(body))}.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+                return True
+
+            def do_DELETE(self):
+                if not self.jobs_api(self.query()[0]):
+                    self.reply(404)
+
             def do_GET(self):
                 path, q = self.query()
+                if self.jobs_api(path):
+                    return
                 if path in FILES and self.headers.get("Host") in ring.hosts:
-                    name, kind = FILES[path]
-                    return self.reply(200, (WEB / name).read_bytes(), kind, WORKER_CSP if name == "worker.js" else PAGE_CSP)
+                    body, name, kind = ring.pages[path]
+                    return self.reply(200, body, kind, WORKER_CSP if name == "worker.js" else PAGE_CSP)
+                if path == "/state":
+                    return self.reply(200, json.dumps(ring.state()).encode()) if self.allowed() else self.reply(403)
                 if path == "/job" and self.allowed():
                     job = ring.jobs.get(int(q.get("id", "0")))
                     if job and job["root"] == self.peer_id():
@@ -157,6 +267,8 @@ class BrowserRing(Backend):
             def do_POST(self):
                 size = int(self.headers.get("Content-Length") or 0)
                 path, q = self.query()
+                if self.jobs_api(path):
+                    return
                 job = ring.jobs.get(int(q.get("id", "0"))) if path == "/result" else None
                 limit = job["max_result"] if job else 65536
                 if not self.allowed() or size > limit:
@@ -188,7 +300,7 @@ class BrowserRing(Backend):
                 self.cv.notify_all()
                 return 200, {"id": me, "peers": others}
             p = self.peers.get(me)
-            if p is None:
+            if p is None or m.get("boot") not in (None, self.boot):  # ids start again with each server
                 return 404, {}
             p.seen = time.monotonic()
             if path == "/signal":
@@ -210,8 +322,46 @@ class BrowserRing(Backend):
                 self.cv.wait_for(lambda: p.signals or p.jobs, 0.5)
                 p.seen = time.monotonic()
                 sig, p.signals = p.signals, []
-                return 200, {"signals": sig, "job": p.jobs.pop(0) if p.jobs else 0}
+                return 200, {"signals": sig, "job": p.jobs.pop(0) if p.jobs else 0, "boot": self.boot}
         return 404, {}
+
+    # -- the dashboard
+
+    def _probe_targets(self):
+        found = []
+        try:
+            for b in list(self.watched.router.backends.values()):
+                try:
+                    t = b.probe()
+                    found.append({"name": b.name, "label": b.label, "available": t.available, "reason": scrub(t.reason)[:300], "device": t.device})
+                except Exception as e:  # one broken driver must not blank the page
+                    found.append({"name": b.name, "label": b.label, "available": False, "reason": scrub(f"{type(e).__name__}: {e}")[:300], "device": ""})
+        finally:
+            with self.cv:
+                self._targets, self._probed, self._probing = found, time.monotonic(), False
+
+    def state(self) -> dict:
+        """What the dashboard shows. Targets are probed off this thread, and only while someone is looking."""
+        from .. import __version__
+
+        now, host = time.monotonic(), host_telemetry()
+        with self.cv:
+            ids, ring = self.live(), set(self.meshed())
+            peers = [{"id": i, "gpu": bool(p.info.get("gpu")), "adapter": str(p.info.get("adapter", ""))[:80], "ops_per_s": p.rate, "cadence": p.cadence, "links": p.links,
+                      "joined_s": now - p.joined, "stages": p.stages, "busy_ms": p.busy_ms, "in_ring": i in ring} for i in ids for p in [self.peers[i]]]
+            job = self.jobs.get(self.status["job"]) if self.status else None
+            doing = {**self.status, "stages": job["stages"]} if job else None
+            if self.watched and not self._probing and now - self._probed > 10:
+                self._probing = True
+                threading.Thread(target=self._probe_targets, daemon=True, name="ocompute-probe").start()
+            names = [(b.name, b.label) for b in self.watched.router.backends.values()] if self.watched else []
+            seen = {t["name"]: t for t in self._targets}
+        machine = {"name": platform.node() or "this machine", "cores": os.cpu_count() or 1, "load": host["load"], "mem_free": host["mem_free"] if host["mem_free"] < 1 << 62 else None,
+                   # No throttle flag is not proof of a cool machine, so without a reading this stays unknown.
+                   "thermal": "throttled" if host["throttled"] else {None: None, 0: "normal", 1: "warm"}.get(host.get("heat"), "hot")}
+        return {"version": __version__, "boot": self.boot, "uptime_s": now - self.started, "host": machine["name"], "peers": peers, "now": doing, "machines": [machine],
+                "targets": [seen.get(n) or {"name": n, "label": label, "available": None, "reason": "", "device": ""} for n, label in names],
+                "jobs": self.watched.recent() if self.watched else []}
 
     # -- membership
 
@@ -285,7 +435,7 @@ class BrowserRing(Backend):
         t0 = time.perf_counter()
         with self.cv:
             n, self.next_job = self.next_job, self.next_job + 1
-            job = self.jobs[n] = {"root": ring[0], "frame": frame, "max_result": size + (1 << 20)}
+            job = self.jobs[n] = {"root": ring[0], "frame": frame, "max_result": size + (1 << 20), "stages": len(stages)}
             if ring[0] not in self.peers:
                 raise BackendError("browser-ring: the first peer left", retryable=True)
             self.peers[ring[0]].jobs.append(n)
@@ -318,6 +468,8 @@ class BrowserRing(Backend):
         notes += [f"stage {r['stage']} ran in JavaScript on peer {r['peer']}: {str(r['note'])[:200]}" for r in recs if r.get("note")]
         with self.cv:
             for r in recs:
+                if p := self.peers.get(r["peer"]):
+                    p.stages, p.busy_ms = p.stages + 1, p.busy_ms + float(r["ms"])
                 ops = sum(node_ops(x) for x in parts[r["stage"]].graph.nodes)
                 if (p := self.peers.get(r["peer"])) and ops > 1e8:  # a smaller job times shader compilation, not the peer
                     p.rate = 0.5 * p.rate + 0.5 * ops / (r["ms"] / 1e3)
