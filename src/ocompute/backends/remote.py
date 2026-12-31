@@ -18,6 +18,7 @@ import threading
 import time
 
 from .. import wire
+from ..cluster import Tally, cut
 from ..ir import Graph
 from .base import PROTOCOL, Artifact, Backend, BackendError, RawResult, Telemetry
 
@@ -25,8 +26,9 @@ from .base import PROTOCOL, Artifact, Backend, BackendError, RawResult, Telemetr
 class _Pipe:
     """A worker behind a command. One request at a time, each with a deadline."""
 
-    def __init__(self, command: list[str]):
-        self.command = command
+    def __init__(self, command: list[str], env: dict | None = None):
+        self.command, self.env = command, env
+        self.has: set[str] = set()  # tensors and graphs this worker was sent, by hash
         self.proc: subprocess.Popen | None = None
         self.answers: queue.Queue = queue.Queue()
         self.err = None
@@ -37,10 +39,11 @@ class _Pipe:
         self.close()
         self.err = tempfile.TemporaryFile()
         try:
-            self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err)
+            self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err,
+                                         env={**os.environ, **self.env} if self.env else None)
         except OSError as e:
             raise BackendError(f"could not start the worker: {e.strerror}") from None
-        self.answers = queue.Queue()
+        self.answers, self.has = queue.Queue(), set()
         threading.Thread(target=self._listen, args=(self.proc, self.answers), daemon=True).start()
 
     @staticmethod
@@ -100,14 +103,13 @@ class RemoteBackend(Backend):
     capabilities = frozenset({"remote", "fp64", "exact"})  # the far router keeps the precision rules
     latency_s, ops_per_s, bytes_per_s = 5e-3, 3e11, 1e8
 
-    def __init__(self, name: str, command: list[str], timeout: float = 600.0, target: str | None = None):
+    def __init__(self, name: str, command: list[str], timeout: float = 600.0, target: str | None = None, env: dict | None = None):
         super().__init__()
         self.name = self.label = self.host = name
-        self.numeric: dict = {}  # how the far side rounds, once it has been probed
         self._heat: tuple[int | None, str] = (None, "not heard from yet")
         self._heard = float("-inf")
         self._asking = False
-        self.pipe, self.timeout, self.target = _Pipe(command), timeout, target
+        self.pipe, self.timeout, self.target = _Pipe(command, env), timeout, target
         self._seen: tuple[float, Telemetry] | None = None
 
     def _talk(self, head: dict, arrays=(), timeout: float = 60.0) -> tuple[dict, list]:
@@ -115,7 +117,7 @@ class RemoteBackend(Backend):
         h, outs = self.pipe.ask(head, arrays, timeout)
         if (theirs := h.get("protocol", 1)) != PROTOCOL:
             self.pipe.close()
-            raise BackendError(f"{self.name} speaks worker protocol {theirs} and this side speaks {PROTOCOL}; install the same version of ocompute on both")
+            raise BackendError(f"{self.name} speaks worker protocol {theirs} and this side speaks {PROTOCOL}; update ocompute so that both are the same version")
         self._heat, self._heard = (h.get("heat"), f"{self.name}: {h.get('heat_source')}"), time.monotonic()
         return h, outs
 
@@ -148,7 +150,6 @@ class RemoteBackend(Backend):
                 return self._seen[1]
             try:
                 h, _ = self._talk({"op": "probe"}, timeout=20)
-                self.numeric = h.get("numeric") or {}
                 t = Telemetry(True, "", f"{self.name} ({', '.join(h['targets'])})", h["load"], h["mem_free"], h["disk_free"], h["throttled"],
                               *self._heat)
             except (BackendError, KeyError) as e:
@@ -170,8 +171,56 @@ class RemoteBackend(Backend):
         c = {"remote_wall_s": round(h["wall_s"], 6), "remote_compile_s": round(h["compile_s"], 6), **h["counters"]}
         return RawResult(outs, h["kernel_s"], f"{self.name}: {h['device']}", h["precision"], c, h["notes"], f"{self.name}/{h['label']}")
 
+    def run_lease(self, graphs: dict[int, Graph], axes, arrays, start: int, stop: int, widths, folds, name, tile: int) -> tuple[list, dict[str, Tally]]:
+        """Tiles of one lease in one round trip. A graph, and an input that every
+        tile reads whole, goes over the link once and is then known by its hash."""
+        with self.lock:
+            self.pipe.open()
+            for again in (False, True):
+                known = set() if again else self.pipe.has
+                inputs, send, new = [], [], set()
+                for i, (a, ax) in enumerate(zip(arrays, axes)):
+                    if ax is not None or a.nbytes < 4096:
+                        inputs.append({"axis": ax})
+                        send.append(cut(a, ax, start, stop))
+                        continue
+                    h = name(i)
+                    inputs.append({"axis": None, "blob": h, "sent": h not in known | new})
+                    if h not in known | new:
+                        send.append(a)
+                        new.add(h)
+                sent = {g.hash: None if g.hash in known else g.to_json() for g in graphs.values()}
+                new |= {h for h, t in sent.items() if t}
+                h, outs = self._talk({"op": "tiles", "graphs": sent, "widths": [[w, graphs[w].hash] for w in widths], "inputs": inputs,
+                                         "folds": sorted(folds.items()), "tile": tile, "target": self.target}, send, self.timeout)
+                if h.get("ok"):
+                    self.pipe.has |= new
+                    break
+                if again or "missing" not in h:  # a worker forgets when it runs short of room
+                    raise BackendError(f"{self.name}: {h.get('error')}", retryable=bool(h.get("retryable")))
+                self.pipe.has = set()
+        it = iter(outs)
+        parts = [[(at, next(it)) for at in slot] for slot in h["parts"]]
+        tallies = {k: Tally(**t) for k, t in h["tallies"].items()}
+        for t in tallies.values():
+            t.labels, t.devices = [f"{self.name}/{x}" for x in t.labels], [f"{self.name}: {x}" for x in t.devices]
+        return parts, tallies
+
     def close(self):
         self.pipe.close()
+
+
+def local_workers(n: int, threads: int | None = None, target: str | None = "cpu") -> list[RemoteBackend]:
+    """`n` worker processes on this machine, named `local-0` and up: a cluster to
+    try things on. The cores are divided among them unless `threads` says."""
+    if n < 1:
+        raise ValueError("local_workers needs at least one worker")
+    src = str(pathlib.Path(__file__).resolve().parents[2])
+    env = {"OCOMPUTE_THREADS": str(threads or max(1, (os.cpu_count() or 1) // n)), "PYTHONPATH": os.pathsep.join(filter(None, [src, os.environ.get("PYTHONPATH")]))}
+    made = [RemoteBackend(f"local-{i}", [sys.executable, "-m", "ocompute.worker"], target=target, env=env) for i in range(n)]
+    for b in made:
+        b.local, b.host = True, "local"  # they share this machine's heat
+    return made
 
 
 # ---------------------------------------------------------------- the LAN

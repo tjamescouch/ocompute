@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -16,7 +15,7 @@ import numpy as np
 from .. import thermal
 from ..ir import Graph
 
-PROTOCOL = 2  # what a worker and its caller must agree on
+PROTOCOL = 3  # what a worker and its caller must agree on
 
 
 class BackendError(RuntimeError):
@@ -106,14 +105,6 @@ class Backend:
 
 
 # ---------------------------------------------------------------- this host
-
-
-def math_library() -> str:
-    """Names the library behind `exp` and the like, or "" if unknown. On macOS it comes with the system."""
-    if sys.platform == "darwin":
-        v = platform.mac_ver()[0]
-        return v and f"macOS {v}"
-    return " ".join(platform.libc_ver()).strip()
 
 _cache: tuple[float, dict] | None = None
 

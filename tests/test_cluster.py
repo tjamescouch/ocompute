@@ -1,362 +1,433 @@
-import concurrent.futures as cf
-import itertools
-import pathlib
-import sys
+"""The cluster scheduler: the same answer whoever computes it, and whoever is lost."""
+import io
+import os
+import signal
 import threading
 import time
 
 import numpy as np
 import pytest
 from fuzz import CARRIERS, random_graph
+from test_sharding import ShardToy
 
 import ocompute as oc
-from ocompute import cluster
-from ocompute.backends.base import BackendError, Telemetry, host_telemetry
+from ocompute import cluster, wire, worker
+from ocompute.backends.base import BackendError
 from ocompute.backends.cpu import CpuBackend
-from ocompute.backends.oracle import OracleBackend
-from ocompute.backends.remote import RemoteBackend
-from ocompute.cluster import cut, numeric_class
 from ocompute.interp import evaluate
-from ocompute.ir import IRError, f32, gf, trace
-from ocompute.router import RoutingError, TooHotError, parse_via
+from ocompute.ir import IRError, analyze_shards, f32, f64, gf, i32
+from ocompute.router import Limits, parse_via
 from ocompute.runtime import Runtime
 
-F = gf(2147483647)
-SRC = pathlib.Path(__file__).parents[1] / "src"
-WORKER = [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(SRC)!r}); from ocompute.worker import main; main()"]
+P = gf(2147483647)
+product = lambda a, b: a @ b  # noqa: E731
 
 
-class Toy(OracleBackend):
-    """The interpreter dressed as a machine, with a speed, a temperature and faults."""
-
-    auto = True
-
-    def __init__(self, name, delay=0.0, wild=False):
-        super().__init__()
-        self.name = self.label = self.host = name
-        self.delay, self.wild, self.temp, self.runs, self.fail, self.up = delay, wild, 0, 0, None, True
-        self.hook = lambda: None
-
-    def heat(self):
-        return self.temp, "toy"
-
-    def probe(self):
-        return Telemetry(self.up, "" if self.up else "unplugged", self.name, **host_telemetry())
-
-    def compile(self, g, tier=1):
-        art = super().compile(g, tier)
-        art.label = f"{self.name}-jit"
-        return art
-
-    def execute(self, art, inputs):
-        self.runs += 1
-        self.hook()
-        time.sleep(self.delay)
-        if self.fail:
-            raise self.fail
-        r = super().execute(art, inputs)
-        if self.wild:  # a machine that rounds its own way
-            r.outputs = [np.nextafter(o, np.inf, dtype=o.dtype) if o.dtype.kind == "f" else o for o in r.outputs]
-        return r
-
-
-@pytest.fixture(autouse=True)
-def small_pieces(monkeypatch):
-    monkeypatch.setattr(cluster, "MIN_OPS", 200)
-    monkeypatch.setattr(cluster, "ALONE", 2)  # these jobs are tiny, and most tests are about sharing them
+def runtime(*backends):
+    return Runtime(list(backends), hot_after=10**9)
 
 
 @pytest.fixture
-def make():
-    made = []
+def toys():
+    rt = runtime(*[ShardToy(n) for n in "abc"])
+    yield rt, *rt.router.backends.values()
+    rt.close()
 
-    def f(*bs):
-        made.append(Runtime([*bs, OracleBackend()]))
-        return made[-1]
 
-    yield f
-    for rt in made:
+@pytest.fixture
+def two():
+    """Two real worker processes."""
+    rt = runtime(*oc.local_workers(2, threads=2))
+    rt.router.limits = Limits(max_load=1e9)  # a busy test machine must not change what is tested
+    yield rt, *rt.router.backends.values()
+    rt.close()
+
+
+def operands(n=64, m=16, k=8, seed=0):
+    r = np.random.default_rng(seed)
+    return [r.integers(0, P.param, s).astype(np.uint32) for s in ((n, m), (m, k))]
+
+
+def graph(fn, *sig):
+    return oc.trace(fn, sig)[0]
+
+
+GF = graph(product, (P, (64, 16)), (P, (16, 8)))
+
+
+def counters(recs, key="tiles"):
+    out = {}
+    for r in recs:
+        out[r.target] = out.get(r.target, 0) + dict(r.counters).get(key, 0)
+    return out
+
+
+# ---------------------------------------------------------------- the policy
+
+
+@pytest.mark.parametrize("bad", ["cluster(a, a)", "cluster(tile=0)", "cluster(tile=1.5)", "cluster(auto)", "cluster(k=3)", "cluster(tile=true)"])
+def test_a_bad_policy_is_refused(bad):
+    with pytest.raises(IRError):
+        parse_via(bad)
+
+
+def test_the_policy_reads():
+    assert parse_via("cluster").cluster and parse_via("cluster").targets == ()
+    p = parse_via("cluster(a, b, tile=4, strict=true, verify=oracle)")
+    assert p.targets == ("a", "b") and p.opt("tile") == 4 and p.strict and p.verify == "oracle" and not p.shard
+
+
+def test_a_rented_machine_is_never_used(toys):
+    rt, *_ = toys
+    far = rt.register(ShardToy("far", off_lan=True))
+    rt.run_encoded(GF, operands(), "cluster(tile=4)")
+    assert not far.runs
+    with pytest.raises(oc.OffLanError):
+        rt.run_encoded(GF, operands(), "cluster(a, far, tile=4)")
+    assert not far.runs
+
+
+def test_local_workers_and_cpu_do_not_share_cores():
+    rt = runtime(CpuBackend(), *oc.local_workers(1))
+    try:
+        assert [b.name for b in rt.router.cluster_targets(parse_via("cluster"))] == ["local-0"]
+        assert [b.name for b in rt.router.cluster_targets(parse_via("cluster(cpu, local-0)"))] == ["cpu", "local-0"]
+    finally:
         rt.close()
 
 
-def product(rt, seed=0, via="cluster", n=24):
-    r = np.random.default_rng(seed)
-    a, b = (oc.array(r.integers(0, F.param, (n, n)), F) for _ in "ab")
-    return oc.omnijit(lambda a, b: a @ b, via=via, rt=rt)(a, b)
+# ---------------------------------------------------------------- the answer
 
 
-def ran(w):
-    return {r.target for r in w.provenance}
+@pytest.mark.parametrize("d", CARRIERS, ids=str)
+def test_random_programs_match_the_interpreter(toys, d):
+    rt, *_ = toys
+    spread = 0
+    for seed in range(25):
+        g, x = random_graph(seed, d)
+        got, recs = rt.run_encoded(g, x, "cluster(tile=1)")
+        spread += any("tiles" in dict(r.counters) for r in recs)
+        for a, b, o in zip(got, evaluate(g, x), g.outputs):
+            if d.exact:
+                np.testing.assert_array_equal(a, b)
+            else:
+                np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4 * max(1, float(np.abs(b).max(initial=0))))
+    assert spread > 3
 
 
-def test_every_subset_of_members_gives_the_same_bytes(make):
+def test_every_way_of_putting_results_together(toys):
+    rt, *_ = toys
+    x = np.random.default_rng(1).integers(-50, 50, (97, 5)).astype(np.int32)
+    g = graph(lambda x: (x * 2, x.sum(0), x.max(0), oc.arg_reduce("argmin", x, 0), oc.broadcast(oc.const(3, i32), (2,))), (i32, x.shape))
+    got, _ = rt.run_encoded(g, [x], "cluster(tile=3)")
+    for a, b in zip(got, evaluate(g, [x])):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_a_float_sum_does_not_depend_on_who_ran_what():
+    x = np.random.default_rng(0).normal(size=(500, 3)).astype(np.float32) * 1e3
+    g = graph(lambda x: (x * x).sum(0), (f32, x.shape))
     seen = set()
-    for k in (1, 2, 3):
-        for names in itertools.combinations("abc", k):
-            w = product(make(*[Toy(n, wild=n == "b") for n in names]))
-            assert ran(w) <= set(names) and len(w.provenance) > 4
-            seen.add(np.asarray(w.value).tobytes())
+    for names, slow in (("a", 0), ("ab", 0), ("abc", 0.002), ("abcde", 0.001)):
+        rt = runtime(*[ShardToy(n) for n in names])
+        rt.router.backends["a"].hook = lambda s=slow: time.sleep(s)
+        for _ in range(3):
+            seen.add(rt.run_encoded(g, [x], "cluster(tile=7)")[0][0].tobytes())
+        rt.close()
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize("seed", range(20))
-@pytest.mark.parametrize("d", [d for d in CARRIERS if d.exact], ids=lambda d: d.name)
-def test_random_programs_match_the_interpreter(make, d, seed):
-    g, xs = random_graph(seed, d)
-    outs, _ = make(Toy("a"), Toy("b")).run_encoded(g, xs, "cluster")
-    for x, y in zip(outs, evaluate(g, xs)):
-        np.testing.assert_array_equal(x, y)
+def test_blocks_give_the_bits_of_tiles():
+    rt = runtime(CpuBackend())
+    x = np.random.default_rng(0).normal(size=(640, 32)).astype(np.float32)
+    y = np.random.default_rng(1).normal(size=(32, 9)).astype(np.float32)
+    g = graph(product, (f32, x.shape), (f32, y.shape))
+    try:
+        runs = [rt.run_encoded(g, [x, y], "cluster(cpu, tile=2)") for _ in range(3)]
+        whole, _ = rt.run_encoded(g, [x, y], "cpu")
+        assert len({r.stage for _, recs in runs for r in recs}) > 1, "no block was ever run"
+        assert all(np.array_equal(o[0], whole[0]) for o, _ in runs)
+    finally:
+        rt.close()
 
 
-def test_cuts_come_from_the_program_alone(make):
-    g, _ = trace(lambda a, b: a @ b, [(F, (24, 24))] * 2)
-    want = {f"{a}:{b}" for a, b in cut(g)[1]}
-    for bs in ([Toy("a")], [Toy("a"), Toy("b", 0.01), Toy("c")]):
-        w = product(make(*bs))
-        assert {dict(r.counters)["shard"].split("[")[1][:-1] for r in w.provenance} == want
+# ---------------------------------------------------------------- compiling
 
 
-def test_a_slow_member_does_less_and_does_not_hold_up_the_end(make):
-    fast, slow = Toy("fast", 0.005), Toy("slow", 0.25)
-    rt = make(fast, slow)
-    product(rt)  # learns the pace
-    fast.runs = slow.runs = 0
-    t0 = time.monotonic()
-    product(rt)
-    assert fast.runs > 5 * max(slow.runs, 1) and time.monotonic() - t0 < 0.6
-
-
-def test_a_cold_compile_is_not_taken_for_slowness(make):
-    class Cold(Toy):
-        def compile(self, g, tier=1):
-            t0 = time.perf_counter()
-            time.sleep(0.2)
-            art = super().compile(g, tier)
-            art.compile_s = time.perf_counter() - t0
-            return art
-
-    rt = make(Cold("cold", 0.005), Toy("other", 0.005))
-    w = product(rt)
-    assert max((s for (_, n), s in rt.cluster.pace.items() if n == "cold"), default=0) < 0.05
-    assert "cold" in ran(w) | ran(product(rt))
-
-
-def test_a_member_lost_mid_job_is_replaced_and_may_come_back(make, monkeypatch):
-    monkeypatch.setattr(cluster, "LOST_S", 0.3)
-    a, b = Toy("a", 0.005), Toy("b", 0.005)
-    rt = make(a, b)
-    good = product(rt).value
-
-    def die():
-        if a.runs == 3:
-            a.fail, a.up = BackendError("a: gone", retryable=True), False
-
-    a.runs, a.hook = 0, die
-    w = product(rt)
-    np.testing.assert_array_equal(w.value, good)
-    assert any("moved on from a" in n for n in w.notes)
-    a.hook, a.fail, a.up = lambda: None, None, True
-    time.sleep(0.35)
-    assert any("a" in ran(product(rt)) for _ in range(3))
-
-
-def test_a_real_worker_killed_mid_job(make):
-    far, near = RemoteBackend("far", WORKER, target="cpu"), Toy("near", 0.02)
-    rt = make(far, near)
-    good = product(rt).value
-    count = itertools.count()
-    ask = far.pipe.ask
-
-    def cut_off(head, *a, **k):
-        if head["op"] == "run" and next(count) == 2:
-            far.pipe.command = ["false"]
-            far.pipe.proc.kill()
-            far.pipe.proc.wait()
-        return ask(head, *a, **k)
-
-    far.pipe.ask = cut_off
-    w = product(rt)
-    np.testing.assert_array_equal(w.value, good)
-    assert "near" in ran(w)
-
-
-def test_a_refusal_bars_a_member_from_that_program_only(make):
-    a, b = Toy("a"), Toy("b", 0.002)
-    rt = make(a, b)
-    a.fail = BackendError("a: cannot do this one")
-    assert ran(product(rt)) == {"b"}
-    assert a.runs == 1  # one refusal is enough
-    a.fail = None
-    assert "a" in ran(product(rt, n=30))
-
-
-def test_it_ends_when_nobody_is_left(make):
-    bs = [Toy("a"), Toy("b")]
-    for b in bs:
-        b.fail = BackendError(f"{b.name}: gone", retryable=True)
-    rt = make(*bs)
-    with pytest.raises(RoutingError, match="no member"):
-        product(rt)
-    for b in bs:
-        b.fail = None
-    product(rt)  # a new job asks again, without waiting for LOST_S
-
-
-def test_a_hot_member_gets_nothing_until_it_is_calm(make):
-    a, b = Toy("hot-a", 0.002), Toy("hot-b", 0.002)
-    rt = make(a, b)
-    a.temp = 2
-    assert ran(product(rt)) == {"hot-b"}
-    a.temp = 0
-    assert any("hot-a" in ran(product(rt)) for _ in range(3))
-
-
-def test_when_all_are_hot_the_job_waits_then_gives_up(make):
-    a, b = Toy("oven-a"), Toy("oven-b")
-    a.temp = b.temp = 2
-    rt = make(a, b)
-    with pytest.raises(TooHotError, match="too hot"):
-        product(rt, via="cluster(heat_wait=0.3)")
-    assert a.runs == b.runs == 0
-    threading.Timer(0.4, lambda: setattr(a, "temp", 0)).start()
-    t0 = time.monotonic()
-    product(rt)
-    assert time.monotonic() - t0 > 0.3 and b.runs == 0
-
-
-def test_a_member_that_stops_to_cool_is_neither_lost_nor_barred(make):
-    a = Toy("sauna")
-    rt = make(a)
-    good = product(rt).value
-
-    def overheat():
-        if a.runs == 3:
-            a.temp, a.fail = 2, BackendError("stopped to cool", retryable=True)
-            threading.Timer(0.2, lambda: (setattr(a, "fail", None), setattr(a, "temp", 0))).start()
-
-    a.runs, a.hook = 0, overheat
-    np.testing.assert_array_equal(product(rt).value, good)
-
-
-def test_jobs_at_once_share_the_members_and_fail_alone(make):
-    a, b = Toy("a", 0.003), Toy("b", 0.003)
-    rt = make(a, b)
-    want = [product(rt, s).value for s in range(4)]
-    bad = f32  # both refuse only this carrier
-    for t in (a, b):
-        run = t.execute
-        t.execute = lambda art, xs, run=run: run(art, xs) if xs[0].dtype.kind != "f" else (_ for _ in ()).throw(BackendError("no reals here"))
-    x = np.ones((24, 24), bad.storage)
-    with cf.ThreadPoolExecutor(5) as pool:
-        broken = pool.submit(lambda: oc.omnijit(lambda x: x @ x, via="cluster", rt=rt)(x))
-        got = [pool.submit(product, rt, s) for s in range(4)]
-        for g, w in zip(got, want):
-            np.testing.assert_array_equal(g.result(20).value, w)
-        with pytest.raises(RoutingError, match="no reals here"):
-            broken.result(20)
-    assert all(m.idle for m in rt.cluster.members.values())
-
-
-def test_repeatable_keeps_reals_to_one_class(make):
-    x = np.random.default_rng(0).standard_normal((40, 40)).astype(np.float32)
-    f = lambda rt, via: oc.omnijit(lambda x: (x @ x).sum(1), via=via, rt=rt)(x)
-    slow, fast = Toy("slow", 0.002), Toy("fast", wild=True)
-    fast.ops_per_s = 4e8
-    rt = make(slow, fast)
-    got = [f(rt, "cluster(repeatable=true)") for _ in range(4)]
-    assert all(ran(w) == {"fast"} for w in got) and len({w.value.tobytes() for w in got}) == 1
-    assert any("numeric class fast" in n for n in got[0].notes)
-    assert ran(product(rt, via="cluster(repeatable=true)")) == {"slow", "fast"}  # exact carriers need no such care
-
-
-def test_like_workers_share_a_numeric_class(make):
-    far = [RemoteBackend(n, WORKER, target="cpu") for n in ("far-1", "far-2")]
-    other = RemoteBackend("far-3", WORKER)  # may pick its own engine, so it stands alone
-    for b in (*far, other):
-        assert b.probe().available
-    assert numeric_class(far[0]) == numeric_class(far[1]) == numeric_class(CpuBackend())
-    assert numeric_class(other) == "far-3"
-    for b in (*far, other):
-        b.close()
-
-
-def test_what_cannot_be_cut_runs_whole(make):
-    rt = make(Toy("a"), Toy("b"))
-    x = oc.array(np.arange(5000) % 7, gf(7))
-    w = oc.omnijit(lambda x: oc.roll(x, 1, 0) * x + oc.roll(x, 2, 0), via="cluster", rt=rt)(x)
-    assert len(w.provenance) == 1 and w.verify().trust == "AGREE"
-
-
-def test_verify_agrees_and_a_referee_runs_no_piece(make):
-    rt = make(Toy("a"), Toy("b"), Toy("c"))
-    w = product(rt).verify()
-    assert w.trust == "AGREE" and w.evidence[-1].detail["points"] == 2
-    w = product(rt, via="cluster(verify=c)")
-    assert w.trust == "AGREE" and "c" not in ran(w)
-
-
-def test_off_lan_members_are_never_drafted(make):
-    away = Toy("away")
-    away.off_lan = True
-    assert ran(product(make(away, Toy("a")))) == {"a"} and away.runs == 0
-
-
-@pytest.mark.parametrize("via", ["shard(cluster, cpu)", "pipeline(cluster, cpu)", "cpu(repeatable=true)", "cluster(repeatable=1)", "cluster(heat_wait=soon)"])
-def test_policies_that_make_no_sense(via):
-    with pytest.raises(IRError):
-        parse_via(via)
-
-
-def test_a_hopeless_member_is_not_even_asked(make):
-    good, hopeless = Toy("good"), Toy("hopeless")
-    hopeless.ops_per_s = good.ops_per_s / 1e5
-    assert ran(product(make(good, hopeless))) == {"good"} and hopeless.runs == 0
-
-
-def test_a_hopeless_member_still_serves_when_it_is_all_there_is(make):
-    slow = Toy("slow")
-    slow.ops_per_s = 1e3
-    assert product(make(slow)).verify().trust == "AGREE"
-
-
-def test_a_refusal_is_remembered_between_runs(make):
-    good, unable = Toy("good"), Toy("unable")
-    unable.fail = BackendError("too many gates")
-    rt = make(good, unable)
-    product(rt)
-    n = unable.runs
-    product(rt)
-    assert n >= 1 and unable.runs == n
-
-
-def test_a_dominant_member_takes_a_short_exact_job_whole(make, monkeypatch):
-    monkeypatch.setattr(cluster, "ALONE", 0.8)
-    best, weak = Toy("best"), Toy("weak")
-    for t, speed in ((best, 1e12), (weak, 2e11)):
-        t.latency_s, t.ops_per_s, t.bytes_per_s = 0, speed, 1e15
-    look = best.probe
-    best.probe = lambda: (time.sleep(0.2), look())[1]  # as a GPU's first probe does
-    rt = make(best, weak)
-    for _ in range(3):
-        w = product(rt)
-        assert ran(w) == {"best"} and len(w.provenance) == 1
-    monkeypatch.setattr(cluster, "ALONE", 2)
-    assert w.value.tobytes() == product(make(weak)).value.tobytes()
-
-
-def test_reals_are_cut_the_same_even_for_one_member(make, monkeypatch):
-    monkeypatch.setattr(cluster, "ALONE", 0.8)
-    x = np.random.default_rng(0).standard_normal((40, 40)).astype(np.float32)
-    f = lambda *bs: oc.omnijit(lambda x: (x @ x).sum(1), via="cluster", rt=make(*bs))(x)
-    one, three = f(Toy("a")), f(Toy("a"), Toy("b"), Toy("c"))
-    assert len(one.provenance) == len(three.provenance) > 1 and one.value.tobytes() == three.value.tobytes()
-
-
-def test_a_slow_first_run_does_not_bar_a_fast_member(make, monkeypatch):
-    monkeypatch.setattr(cluster, "PIECES", 2)
-    fast, slow = Toy("fast"), Toy("slow", 0.02)
-    fast.hook = lambda: time.sleep(0.3 if fast.runs == 1 else 0)
-    rt = make(fast, slow)
+def test_few_kernel_shapes_however_many_tiles(toys):
+    rt, a, b, c = toys
+    x = operands(n=1003)
+    g = graph(product, (P, (1003, 16)), (P, (16, 8)))
     for _ in range(4):
-        w = product(rt)
-    assert "fast" in ran(w)
+        rt.run_encoded(g, x, "cluster(tile=2)")
+    for t in (a, b, c):
+        assert t.compiles <= len(cluster.BLOCKS) + 1
+    before = [t.compiles for t in (a, b, c)]
+    rt.jit.max_entries = 10**6
+    y = np.random.default_rng(0).normal(size=(1003, 3))
+    s = graph(lambda x: (x * x).sum(0), (f64, y.shape))
+    for _ in range(3):
+        rt.run_encoded(s, [y], "cluster(tile=2)")
+    assert all(t.compiles - n <= 2 for t, n in zip((a, b, c), before)), "a float sum runs only as tiles"
+
+
+def test_the_program_alone_sets_the_tile():
+    spec = analyze_shards(graph(product, (P, (4096, 512)), (P, (512, 512))))
+    w = cluster.tile_width(spec)
+    assert 1 <= w and -(-spec.extent // w) <= cluster.MAX_TILES
+    small = analyze_shards(GF)
+    assert cluster.tile_width(small) == small.extent  # not worth cutting up
+    assert cluster.blocks(75, True) == [64, 8, 1, 1, 1] and cluster.blocks(3, False) == [1, 1, 1]
+
+
+def test_small_or_coupled_work_runs_whole(toys):
+    rt, *_ = toys
+    _, (r,) = rt.run_encoded(GF, operands(), "cluster")
+    assert any("too little work" in n for n in r.notes)
+    g = graph(lambda x: oc.roll(x, 1, 0), (i32, (8,)))
+    _, (r,) = rt.run_encoded(g, [np.arange(8, dtype=np.int32)], "cluster")
+    assert any("no independent axis" in n for n in r.notes)
+    with pytest.raises(IRError):
+        rt.run_encoded(g, [np.arange(8, dtype=np.int32)], "cluster(a, b, strict=true)")
+
+
+# ---------------------------------------------------------------- balance and loss
+
+
+def test_a_fast_machine_does_more(toys):
+    rt, a, b, c = toys
+    a.hook = lambda: time.sleep(0.02)
+    b.hook = lambda: time.sleep(0.002)
+    x = np.random.default_rng(0).normal(size=(200, 3))
+    g = graph(lambda x: (x * x).sum(0), (f64, x.shape))
+    _, recs = rt.run_encoded(g, [x], "cluster(a, b, tile=1)")
+    n = counters(recs)
+    assert sum(n.values()) == 200 and n["b"] > 3 * n["a"]
+
+
+@pytest.mark.parametrize("fail", ["run", "compile"])
+def test_a_failing_machine_is_let_go(toys, fail):
+    rt, a, b, c = toys
+    b.fail = fail
+    a.hook = c.hook = lambda: time.sleep(0.005)  # leave b time to try
+    x = operands()
+    got, recs = rt.run_encoded(GF, x, "cluster(a, b, c, tile=1)")
+    np.testing.assert_array_equal(got[0], evaluate(GF, x)[0])
+    assert "b" not in counters(recs) and b.runs <= cluster.STRIKES
+    assert any(n.startswith("b ") for r in recs for n in r.notes)
+    with pytest.raises(BackendError, match="b"):
+        rt.run_encoded(GF, x, "cluster(b, a, tile=1, strict=true)")
+
+
+def test_a_fault_that_passes_is_tried_again(toys):
+    rt, a, *_ = toys
+    left = [1]
+
+    def once():
+        if left and left.pop():
+            raise BackendError("a hiccup", retryable=True)
+    a.hook = once
+    x = operands()
+    got, _ = rt.run_encoded(GF, x, "cluster(a, tile=4)")
+    np.testing.assert_array_equal(got[0], evaluate(GF, x)[0])
+
+
+def test_when_all_are_lost_the_error_says_why(toys):
+    rt, a, b, c = toys
+    a.fail, b.fail, c.health = "run", "compile", {"available": False, "reason": "unplugged"}
+    with pytest.raises(BackendError) as e:
+        rt.run_encoded(GF, operands(), "cluster(tile=4)")
+    for said in ("device lost", "compile failed", "unplugged"):
+        assert said in str(e.value)
+
+
+def test_a_backend_that_breaks_its_contract_cannot_hang_the_job(toys):
+    rt, a, *_ = toys
+
+    def broken():
+        raise RuntimeError("not a BackendError")
+    a.probe = broken
+    with pytest.raises(BackendError, match="not a BackendError"):
+        rt.run_encoded(GF, operands(), "cluster(a, tile=4)")
+
+
+def test_a_hung_machine_does_not_hold_up_the_answer(toys):
+    rt, a, b, c = toys
+    gate = threading.Event()
+    a.hook = lambda: gate.wait(30)
+    x = operands()
+    t0 = time.monotonic()
+    try:
+        got, recs = rt.run_encoded(GF, x, "cluster(a, b, tile=1)")
+        assert time.monotonic() - t0 < 10
+        np.testing.assert_array_equal(got[0], evaluate(GF, x)[0])
+        assert counters(recs) == {"b": 64} and counters(recs, "rescued")["b"] >= 1
+    finally:
+        gate.set()
+
+
+def test_the_first_to_start_leaves_a_share_for_the_rest():
+    lanes = [cluster.Lane(ShardToy(str(i)), {1: 1e9, 8: 2e9, 64: 3e9}) for i in range(8)]
+    board = cluster.Board(256, lanes, 256, False)
+    board.join(lanes[0], "ready")
+    x = board.take(lanes[0])
+    assert x.last - x.first <= 256 / 8
+
+
+def test_a_lease_answered_twice_counts_once():
+    a, b = (cluster.Lane(ShardToy(n), {1: 1e9}, state="ready") for n in "ab")
+    board = cluster.Board(2, [a, b], 1, False)
+    slow = board.take(a)
+    board.finish(board.take(b), [["second"]], {}, 0.01)
+    slow.since -= 60
+    rescue = board.take(b)
+    assert rescue.copy and rescue.first == slow.first
+    board.finish(rescue, [["first"]], {}, 0.01)
+    board.finish(slow, [["too late"]], {}, 60)
+    assert board.left == 0 and sorted(board.results) == [(0, [["first"]]), (1, [["second"]])]
+    assert (a.leases, b.leases, b.copies) == (0, 2, 1)
+
+
+def test_a_busy_machine_is_kept_in_reserve(toys):
+    rt, a, b, c = toys
+    a.health = {"load": 99.0}
+    _, recs = rt.run_encoded(GF, operands(), "cluster(a, b, tile=4)")
+    assert "a" not in counters(recs)
+    b.health = {"load": 99.0}
+    _, recs = rt.run_encoded(GF, operands(), "cluster(a, b, tile=4)")
+    assert sum(counters(recs).values()) == 16  # but used when there is nothing better
+
+
+# ---------------------------------------------------------------- trust
+
+
+def test_a_witness_covers_the_whole_cluster(toys):
+    rt, a, b, c = toys
+    rt.register(__import__("ocompute.backends.oracle", fromlist=["x"]).OracleBackend())
+    f = oc.omnijit(product, rt=rt)
+    x = [oc.array(v, P) for v in operands()]
+    w = f.on("cluster(a, b, tile=2)")(*x).verify()
+    assert w.trust == "AGREE" and w.evidence[-1].detail["points"] == 2
+    with pytest.raises(ValueError):
+        w.verify(w.provenance[0].target)
+    b.bend = lambda outs: [o ^ 1 for o in outs]
+    a.hook = lambda: time.sleep(0.005)  # so that b does some
+    assert f.on("cluster(a, b, tile=2)")(*x).verify().trust == "DISAGREE"
+
+
+# ---------------------------------------------------------------- real processes
+
+
+def test_workers_agree_and_shared_inputs_go_over_once(two):
+    rt, a, b = two
+    r = np.random.default_rng(0)
+    big = [r.integers(0, P.param, s).astype(np.uint32) for s in ((96, 256), (256, 64))]
+    g = graph(product, (P, (96, 256)), (P, (256, 64)))
+    sent = []
+    for t in (a, b):
+        ask = t.pipe.ask
+        t.pipe.ask = lambda head, arrays=(), timeout=60, _a=ask, _n=t.name: (sent.append((_n, head.get("op"), [x.shape for x in arrays])), _a(head, arrays, timeout))[1]
+    for _ in range(2):
+        got, _ = rt.run_encoded(g, big, "cluster(tile=1)")
+        np.testing.assert_array_equal(got[0], evaluate(g, big)[0])
+    leases = [(n, s) for n, op, s in sent if op == "tiles"]
+    carried = [n for n, s in leases if (256, 64) in s]
+    assert len(leases) > len(carried) and sorted(carried) == sorted({n for n, _ in leases})  # once to each that worked
+
+
+def test_a_worker_killed_mid_job_costs_nothing_but_time(two):
+    rt, a, b = two
+    x = np.random.default_rng(0).normal(size=(600, 400))
+    g = graph(lambda x: oc.reduce("add", oc.unary("tanh", x) * x, (0, 1)), (f64, x.shape))
+    want = rt.run_encoded(g, [x], "cluster(tile=2)")[0][0]
+    rt.cluster.rates.clear()
+    killed = []
+
+    def kill():
+        end = time.monotonic() + 20
+        while not killed and time.monotonic() < end:
+            if any(k.startswith("ocompute-local-0") for k in [t.name for t in threading.enumerate()]) and a.pipe.proc:
+                os.kill(a.pipe.proc.pid, signal.SIGKILL)
+                killed.append(1)
+    t = threading.Thread(target=kill)
+    t.start()
+    got = rt.run_encoded(g, [x], "cluster(tile=2)")[0][0]
+    t.join()
+    assert killed and got.tobytes() == want.tobytes()
+    assert rt.run_encoded(g, [x], "cluster(local-0, tile=2)")[0][0].tobytes() == want.tobytes()  # it is started again
+
+
+def test_an_old_worker_is_named_as_such(two, monkeypatch):
+    rt, a, b = two
+    monkeypatch.setattr("ocompute.backends.remote.PROTOCOL", 99)
+    with pytest.raises(BackendError, match="update ocompute"):
+        rt.run_encoded(GF, operands(), "cluster(local-0, tile=4)")
+
+
+# ---------------------------------------------------------------- the worker, fed by hand
+
+
+def talk(*frames, store=None, monkeypatch=None):
+    if store is not None:
+        monkeypatch.setattr(worker, "STORE_BYTES", store)
+    fin, fout = io.BytesIO(), io.BytesIO()
+    for head, arrays in frames:
+        wire.write(fin, head, arrays)
+    fin.seek(0)
+    rt = runtime(ShardToy("cpu"))
+    worker.serve(fin, fout, rt)
+    rt.close()
+    fout.seek(0)
+    out = []
+    while (m := wire.read(fout)) is not None:
+        out.append(m)
+    return out
+
+
+def lease(x, y, *, graph=True, sent=True, **over):
+    g = analyze_shards(GF).graph_for(4)
+    n = x.shape[0] // 4
+    h = {"op": "tiles", "graphs": {g.hash: g.to_json() if graph else None}, "widths": [[4, g.hash]] * n,
+         "inputs": [{"axis": 0}, {"axis": None, "blob": cluster.digest(y), "sent": sent}], "folds": [], "tile": 4, "target": "cpu", **over}
+    return h, [x, y] if sent else [x]
+
+
+def test_a_worker_remembers_and_says_when_it_forgot(monkeypatch):
+    x, y = operands(8)
+    want = evaluate(graph(product, (P, (8, 16)), (P, (16, 8))), [x, y])[0]
+    full, brief = lease(x, y), lease(x, y, graph=False, sent=False)
+    for h, outs in talk(full, brief):
+        assert h["ok"], h
+        np.testing.assert_array_equal(np.concatenate(outs), want)
+    (first, _), (second, _) = talk(full, brief, store=10, monkeypatch=monkeypatch)
+    assert first["ok"] and not second["ok"] and cluster.digest(y) in second["missing"]
+
+
+def test_a_forgetful_worker_is_sent_everything_again(two, monkeypatch):
+    rt, a, b = two
+    big = [np.random.default_rng(0).integers(0, P.param, s).astype(np.uint32) for s in ((64, 256), (256, 64))]
+    g = graph(product, (P, (64, 256)), (P, (256, 64)))
+    rt.run_encoded(g, big, "cluster(local-0, tile=4)")
+    a.pipe.has |= {cluster.digest(big[1] ^ 1), *[analyze_shards(g).graph_for(w).hash for w in (3,)]}  # things it never had
+    other = [big[0], big[1] ^ 1]
+    np.testing.assert_array_equal(rt.run_encoded(g, other, "cluster(local-0, tile=3)")[0][0], evaluate(g, other)[0])
+
+
+def test_a_worker_refuses_what_does_not_add_up():
+    x, y = operands(8)
+    h, arrays = lease(x, y)
+    bad = [
+        (h, [x, y ^ 1]),  # not the tensor its hash names
+        (h, [x[:4], y]),  # fewer rows than the widths say
+        (h, [x.astype(np.int32), y]),
+        (h, [np.full_like(x, 0xFFFFFFFF), y]),  # not a value of GF(p)
+        (h, [x]),  # an input short
+        ({**h, "widths": [[5, h["widths"][0][1]]] * 2}, arrays),
+        ({**h, "graphs": {"0" * 64: next(iter(h["graphs"].values()))}}, arrays),
+        ({**h, "folds": [[7, "add"]]}, arrays),
+        ({k: v for k, v in h.items() if k != "inputs"}, arrays),
+        ({**h, "tile": 0}, arrays),
+        ({**h, "widths": []}, arrays),
+    ]
+    answers = talk(*bad, (h, arrays))
+    assert [a["ok"] for a, _ in answers] == [False] * len(bad) + [True]

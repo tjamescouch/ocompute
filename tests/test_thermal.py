@@ -15,6 +15,8 @@ from ocompute import thermal, wire
 from ocompute.backends import base, metal
 from ocompute.backends.base import BackendError, host_telemetry
 from ocompute.backends.cpu import CpuBackend
+from ocompute.backends.oracle import OracleBackend
+from ocompute.router import TooHotError
 from ocompute.runtime import Runtime
 
 X = np.arange(6.0)
@@ -223,6 +225,7 @@ def test_a_long_loop_pauses_and_goes_on_to_the_same_answer(quick):
     art = b.compile(g)
     calm = b.execute(art, [x])
     quick.write_text("2")
+    thermal.reset()  # or the calm reading may still stand
     thermal.level()
     threading.Timer(0.8, quick.write_text, ["0"]).start()
     t = time.monotonic()
@@ -235,6 +238,7 @@ def test_a_long_loop_pauses_and_goes_on_to_the_same_answer(quick):
 def test_a_machine_that_stays_hot_gives_the_work_back(quick, monkeypatch):
     monkeypatch.setattr(thermal, "PAUSE_S", 0.3)
     quick.write_text("2")
+    thermal.reset()  # or the calm reading may still stand
     thermal.level()
     b = CpuBackend()
     g, _ = oc.trace(loop(), [(oc.f64, (64,))])
@@ -280,7 +284,7 @@ def test_a_hot_worker_over_a_real_pipe(tmp_path, monkeypatch):
     b = oc.RemoteBackend("far", ["env", f"OCOMPUTE_HEAT={f}", *WORKER])
     assert b.heat()[0] is None and b.host == "far" and b.pipe.proc is None  # asking never dials
     t = b.probe()
-    assert t.heat == 0 and b.numeric["engines"]["cpu"] and b.numeric["arch"]
+    assert t.heat == 0
     f.write_text("2")
     end = time.monotonic() + 10
     while b.heat()[0] != 2 and time.monotonic() < end:
@@ -318,3 +322,91 @@ def test_another_protocol_is_refused_by_number(tmp_path):
         b.execute(b.compile(g), [X])
     b.close()
     assert os.environ["OCOMPUTE_HEAT"] == "0"
+
+
+# ---------------------------------------------------------------- a cluster in the heat
+
+
+class Box(OracleBackend):
+    """The interpreter as a machine of its own, with a temperature."""
+
+    auto = True
+
+    def __init__(self, name, speed=1e9):
+        super().__init__()
+        self.name = self.label = self.host = name
+        self.ops_per_s, self.temp, self.runs, self.hook = speed, 0, 0, lambda: None
+
+    def heat(self):
+        return self.temp, "test"
+
+    def execute(self, art, inputs):
+        self.runs += 1
+        self.hook()
+        return super().execute(art, inputs)
+
+
+@pytest.fixture
+def boxes():
+    thermal.reset()
+    a, b = Box("a"), Box("b")
+    rt = Runtime([a, b, OracleBackend()])
+    yield rt, a, b
+    rt.close()
+
+
+def spread(rt, via="cluster(tile=2)"):
+    x = oc.array(np.arange(64 * 8).reshape(64, 8) % 101, oc.gf(101))
+    return oc.omnijit(lambda x: x * x + x, via=via, rt=rt)(x)
+
+
+def test_a_hot_machine_gets_no_tile(boxes):
+    rt, a, b = boxes
+    good = spread(rt).value
+    a.runs, a.temp = 0, 2
+    assert np.array_equal(spread(rt).value, good) and a.runs == 0
+
+
+def test_a_machine_that_heats_up_mid_job_stops_and_the_other_finishes(boxes):
+    rt, a, b = boxes
+    a.hook = lambda: setattr(a, "temp", 2)
+    b.hook = lambda: time.sleep(0.01)
+    good = spread(rt, "cluster(b, tile=2)").value
+    assert np.array_equal(spread(rt).value, good) and a.runs <= 1
+
+
+def test_a_job_waits_for_a_hot_cluster_to_cool_or_says_it_did_not(boxes):
+    rt, a, b = boxes
+    a.temp = b.temp = 2
+    with pytest.raises(TooHotError, match="too hot"):
+        spread(rt, "cluster(tile=2, heat_wait=0.2)")
+    assert a.runs == b.runs == 0
+    threading.Timer(0.3, setattr, (b, "temp", 0)).start()
+    t = time.monotonic()
+    spread(rt)
+    assert time.monotonic() - t > 0.25 and a.runs == 0
+
+
+def test_stopping_to_cool_is_not_a_fault(boxes):
+    rt, a, b = boxes
+    left = [3]
+
+    def overheat():
+        if left[0]:
+            left[0] -= 1
+            a.temp = 2
+            threading.Timer(0.05, setattr, (a, "temp", 0)).start()
+            raise BackendError("stopped to cool", retryable=True)
+
+    a.hook = overheat
+    assert spread(rt, "cluster(a, tile=2)").value is not None and left == [0]
+
+
+def test_a_target_rated_hopeless_is_a_last_resort(boxes):
+    rt, a, b = boxes
+    a.ops_per_s = 1.0
+    spread(rt)
+    assert a.runs == 0
+    b.hook = lambda: (_ for _ in ()).throw(BackendError("gone"))
+    spread(rt)
+    assert a.runs

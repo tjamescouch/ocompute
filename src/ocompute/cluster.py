@@ -1,319 +1,405 @@
-"""`via cluster`: every machine at hand, used as if it were one.
+"""One program over many machines that come, go and differ in speed.
 
-A job is cut by its own size, never by who is here, so the pieces and the order
-they are folded in are the same on any cluster. Members then pull pieces as they
-finish, so a fast one does more, a lost one's piece moves on, and a hot one rests.
+The shard axis is cut into tiles. The program alone decides where the cuts
+fall, never the cluster, so a float sum adds the same partial sums in the same
+order however the work was shared out. Machines pull leases, which are runs of
+neighbouring tiles, sized to the speed each has shown. Where it cannot change
+the answer, 8 or 64 tiles run as one block, to fill a wide device; so a machine
+compiles at most four kernel shapes, those three and the shorter last tile. A lease lost
+with its machine is queued again; one that is late is also given to an idle
+machine, and the first answer wins.
 """
 from __future__ import annotations
 
-import platform
-import sys
+import collections
+import hashlib
+import math
 import threading
 import time
 from dataclasses import dataclass, field, replace
+from typing import Callable, Sequence
 
-from .backends.base import Backend, BackendError, Telemetry, math_library
-from .backends.remote import RemoteBackend
-from .ir import Graph, IRError, ShardSpec, analyze_shards
-from .router import ExecutionPlan, Placement, Policy, RoutingError, ShardSlice, TooHotError, whole
-from .thermal import governor
+import numpy as np
 
-PIECES, MIN_OPS = 32, 50_000_000  # a smaller piece costs more to send than to run
-MOST_PIECES, MAX_OPS = 256, 10_000_000_000  # a longer piece is slow to yield to heat
-FRESH_S = 5.0  # how long a probe is believed
-LOST_S = 30.0  # then a lost member is asked again
-HOPELESS = 10  # a member this many times slower at one piece than another at the whole job is not used
-ALONE = 0.8  # with this share of the speed, the best member does better without help
-TICK_S = 0.05  # heat and rest change without telling anyone
+from .backends.base import Backend, BackendError
+from .interp import _ufunc2
+from .ir import Graph, IRError, ShardSpec
+from .router import TooHotError
+from .thermal import Governor, governor
 
-
-def cut(g: Graph) -> tuple[ShardSpec, list[tuple[int, int]]] | None:
-    """Where to cut, from the program alone. None: run it whole."""
-    n = max(min(PIECES, g.ops // MIN_OPS), min(MOST_PIECES, g.ops // MAX_OPS))
-    if n < 2 or (spec := analyze_shards(g)) is None:
-        return None
-    w = -(-spec.extent // min(n, spec.extent))  # equal widths, so all but the last share a compile
-    return spec, [(a, min(a + w, spec.extent)) for a in range(0, spec.extent, w)]
+MAX_TILES = 256
+MAX_SUMS = 64  # tiles of a float reduction, which cannot run as blocks
+BLOCKS = (1, 8, 64)
+MIN_TILE_OPS = 1 << 24  # less work than this is not worth a kernel call of its own
+LEASE_S = 0.05  # how long a lease should take, unless the link is slow
+MAX_LEASE_BYTES = 256 << 20
+LATE_S = 0.1  # no lease is late before this
+TRY_S = 0.4  # the longest a first try of a bigger block may be expected to take
+HOPELESS = 10  # a target rated this many times slower at one tile than another at everything is only a last resort
+STRIKES = 2  # failures in a row before a machine is let go
 
 
-def numeric_class(b: Backend) -> str:
-    """Members of one class give the same bits for reals: one engine, one kind of
-    processor, one math library. Anything unsure of that is a class of its own."""
-    if isinstance(b, RemoteBackend):
-        n = b.numeric
-        if b.target == "cpu" and n.get("libc"):
-            return f"{n['engines']['cpu']} {n['arch']} {n['os']} {n['libc']}"
-        return b.name
-    libc = math_library()
-    return f"{b.label} {platform.machine()} {sys.platform} {libc}" if b.name == "cpu" and libc else b.name
+def tile_width(spec: ShardSpec) -> int:
+    """Elements per tile: a function of the program only."""
+    one = spec.graph_for(1).ops
+    per = max(1, spec.graph_for(2).ops - one)
+    return min(spec.extent, max(math.ceil(spec.extent / (MAX_TILES if joinable(spec) else MAX_SUMS)), math.ceil(MIN_TILE_OPS / per)))
 
 
-@dataclass
-class _Member:
-    """What is known of one backend, whichever job learned it."""
-
-    b: Backend
-    idle: bool = True
-    tel: Telemetry | None = None
-    seen: float = 0.0
-    asking: bool = False
-    lost_until: float = 0.0
-    lost: str = ""
+def joinable(spec: ShardSpec) -> bool:
+    """May neighbouring tiles run as one without changing a bit? Not if floats are added up along the axis."""
+    return all(o.dtype.exact for o in spec.outputs if o.kind == "reduce")
 
 
-@dataclass
-class _Job:
-    g: Graph
-    waiting: int
-    pool: list[str]
-    began: float
-    why: dict[str, str]  # members ruled out for the whole job
-    crowded: bool = False  # every member stayed over its limits, so they are used anyway
-    hot_since: float | None = None
-    error: BaseException | None = None
-    notes: tuple[str, ...] = ()
+def blocks(tiles: int, join: bool) -> list[int]:
+    """A run of whole tiles as the fewest blocks."""
+    out = []
+    for n in reversed(BLOCKS if join else (1,)):
+        out += [n] * (tiles // n)
+        tiles %= n
+    return out
+
+
+def digest(a: np.ndarray) -> str:
+    h = hashlib.sha256(f"{a.dtype.name}{list(a.shape)}".encode())
+    h.update(np.ascontiguousarray(a).reshape(-1).view(np.uint8))
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- running tiles
 
 
 @dataclass
-class Piece(Placement):
-    """A placement whose target is chosen only when a member is free."""
+class Tally:
+    """What ran one kernel shape during a lease or a job, added up."""
 
-    job: _Job = None
-    width: int = 1
-    barred: dict[str, str] = field(default_factory=dict)
-    prefer: str = ""  # the member to wait for, unless it is hot or lost
-    returned: int = 0  # times a member handed it back to cool down
+    labels: list = field(default_factory=list)
+    devices: list = field(default_factory=list)
+    precisions: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
+    kernel_s: float = 0.0
+    compile_s: float = 0.0
+    tiles: int = 0
+
+    def add(self, o: "Tally") -> None:
+        for k in ("labels", "devices", "precisions", "notes"):
+            mine = getattr(self, k)
+            mine += [x for x in getattr(o, k) if x not in mine]
+        self.kernel_s += o.kernel_s
+        self.compile_s += o.compile_s
+        self.tiles += o.tiles
+
+    @staticmethod
+    def of(rec, tiles: int) -> "Tally":
+        return Tally([rec.label], [rec.device], [rec.precision], list(rec.notes), rec.kernel_s, rec.compile_s, tiles)
+
+
+Parts = list  # per output slot of the tile graph: [(offset, array), ...]
+
+
+def cut(a: np.ndarray, axis: int | None, start: int, stop: int) -> np.ndarray:
+    return a if axis is None else np.ascontiguousarray(a[(slice(None),) * axis + (slice(start, stop),)])
+
+
+def run_tiles(graph_for: Callable[[int], Graph], axes: Sequence[int | None], arrays: Sequence[np.ndarray], widths: Sequence[int],
+              folds: dict[int, str], step: Callable, tile: int) -> tuple[Parts, dict[str, Tally]]:
+    """Run neighbouring blocks of `arrays`, each some tiles wide. `folds` names the slots whose partial
+    results may be combined here; only exact carriers, where order cannot show."""
+    parts: Parts = []
+    tallies: dict[str, Tally] = {}
+    at = 0
+    for w in widths:
+        g = graph_for(w)
+        outs, rec = step(g, [cut(a, ax, at, at + w) for a, ax in zip(arrays, axes)])
+        tallies.setdefault(g.hash, Tally()).add(Tally.of(rec, math.ceil(w / tile)))
+        parts = parts or [[] for _ in outs]
+        for slot, o in enumerate(outs):
+            if slot in folds and parts[slot]:
+                d = g.outputs[slot].dtype
+                parts[slot][0] = (0, np.asarray(_ufunc2(folds[slot], d, parts[slot][0][1], o)).astype(d.storage, copy=False))
+            else:
+                parts[slot].append((at, o))
+        at += w
+    return parts, tallies
+
+
+# ---------------------------------------------------------------- who does what
+
+
+@dataclass
+class Lease:
+    first: int  # tiles, not elements
+    last: int
+    lane: "Lane"
+    copy: bool = False
+    since: float = field(default_factory=time.monotonic)
+
+
+@dataclass(eq=False)
+class Lane:
+    """One target's share of one job."""
+
+    target: Backend
+    rates: dict[int, float] = field(default_factory=dict)  # tiles a second, by block size
+    state: str = "joining"  # joining | ready | reserve | gone
+    why: str = ""
+    strikes: int = 0
+    leases: int = 0
+    copies: int = 0
+    busy_s: float = 0.0
+    tallies: dict = field(default_factory=dict)
+    heat: Governor | None = None
+
+    @property
+    def hot(self) -> bool:
+        return self.heat is not None and self.heat.hot
+
+    @property
+    def rate(self) -> float | None:
+        return max(self.rates.values(), default=None)
+
+
+class Board:
+    """The job's shared state. Every method takes the lock."""
+
+    def __init__(self, tiles: int, lanes: list[Lane], max_lease: int, strict: bool, blocky: bool = True, heat_wait: float = 600.0):
+        self.cond = threading.Condition()
+        self.ready: collections.deque[tuple[int, int]] = collections.deque([(0, tiles)])
+        self.out: list[Lease] = []
+        self.left, self.lanes, self.max_lease, self.strict, self.blocky = tiles, lanes, max_lease, strict, blocky
+        self.results: list[tuple[int, Parts]] = []
+        self.error: str | None = None
+        self.stopped = False
+        self.heat_wait, self.hot_since, self.too_hot = heat_wait, None, False
+
+    @property
+    def over(self) -> bool:
+        return self.stopped or self.error is not None or self.left == 0
+
+    def join(self, lane: Lane, state: str, why: str = "") -> None:
+        with self.cond:
+            lane.state, lane.why = state, why
+            self._check(lane)
+            self.cond.notify_all()
+
+    def _check(self, lane: Lane) -> None:
+        if lane.state != "gone" or self.over:
+            return
+        if self.strict:
+            self.error = f"{lane.target.name}: {lane.why}"
+        elif all(x.state == "gone" for x in self.lanes):
+            self.error = "every target was lost:\n  " + "\n  ".join(f"{x.target.name}: {x.why}" for x in self.lanes)
+
+    def _size(self, lane: Lane) -> int:
+        if lane.rate is None:
+            return 1  # the first tile compiles the kernel and measures the target
+        waiting = sum(b - a for a, b in self.ready)
+        # Those still joining count: the first to start must not take their share.
+        others = sum(x.rate or lane.rate for x in self.lanes if x.state in ("joining", "ready") and not x.hot and x is not lane)
+        # Half of its fair share of what is left, so that leases shrink towards the end.
+        most = min(math.ceil(waiting / 2 * lane.rate / (lane.rate + others)), self.max_lease)
+        if self.blocky:
+            up = 8 * max(lane.rates, key=lane.rates.get)
+            if up in BLOCKS and up not in lane.rates and up <= most and up / lane.rate < TRY_S:
+                return up
+        n = max(1, min(int(lane.rate * max(LEASE_S, 10 * lane.target.latency_s)), most))
+        block = next(k for k in reversed(BLOCKS if self.blocky else (1,)) if k <= n)
+        return n // block * block
+
+    def _late(self, lane: Lane, now: float) -> Lease | None:
+        """The most overdue lease that this idle target could still beat."""
+        if lane.rate is None:
+            return None
+        found = None
+        for x in self.out:
+            n, age = x.last - x.first, now - x.since
+            if x.lane is lane or sum(y.first == x.first for y in self.out) > 1:
+                continue
+            limit = max(LATE_S, 2 * n / lane.rate, 2 * n / x.lane.rate if x.lane.rate else 0.0)
+            if age > limit and (found is None or age > now - found.since):
+                found = x
+        return found
+
+    def take(self, lane: Lane) -> Lease | None:
+        with self.cond:
+            while not self.over and lane.state != "gone":
+                fit = lane.heat is None or lane.heat.ready()
+                may = fit and (lane.state == "ready" or not any(x.state in ("joining", "ready") and not x.hot for x in self.lanes))
+                if may and self.ready:
+                    n = self._size(lane)  # looks at the queue, so before taking from it
+                    a, b = self.ready.popleft()
+                    m = min(b, a + n)
+                    if m < b:
+                        self.ready.appendleft((m, b))
+                    self.out.append(got := Lease(a, m, lane))
+                    return got
+                if may and (x := self._late(lane, time.monotonic())):
+                    self.out.append(got := Lease(x.first, x.last, lane, copy=True))
+                    return got
+                self.cond.wait(0.02 if self.out else 0.25)
+            return None
+
+    def finish(self, lease: Lease, parts: Parts, tallies: dict[str, Tally], took: float) -> None:
+        with self.cond:
+            lane, n = lease.lane, lease.last - lease.first
+            lane.strikes = 0
+            if lane.heat:
+                lane.heat.ready(took)  # a warm machine now rests for as long
+            seen = n / max(took - sum(t.compile_s for t in tallies.values()), 1e-6)
+            block = blocks(n, self.blocky)[0]
+            lane.rates[block] = 0.5 * (lane.rates.get(block, seen) + seen)
+            if lease in self.out:  # otherwise another copy answered first
+                self.out = [x for x in self.out if x.first != lease.first]
+                self.left -= n
+                self.results.append((lease.first, parts))
+                lane.leases += 1
+                lane.copies += lease.copy
+                lane.busy_s += took
+                for k, t in tallies.items():
+                    lane.tallies.setdefault(k, Tally()).add(t)
+            self.cond.notify_all()
+
+    def fail(self, lease: Lease, why: str, retryable: bool) -> None:
+        with self.cond:
+            lane = lease.lane
+            if lease in self.out:
+                self.out.remove(lease)
+                if not any(x.first == lease.first for x in self.out):
+                    self.ready.appendleft((lease.first, lease.last))
+            lane.strikes += not (retryable and lane.heat and lane.heat.too_hot())  # stopping to cool is no fault
+            lane.why = why
+            if self.strict or not retryable or lane.strikes >= STRIKES:
+                lane.state = "gone"
+            self._check(lane)
+            self.cond.notify_all()
+
+    def wait(self, threads: Sequence[threading.Thread] = ()) -> None:
+        with self.cond:
+            while not self.over:
+                self.cond.wait(min(0.5, max(0.01, self.heat_wait)))
+                self._watch_heat()
+                if threads and not self.over and not any(t.is_alive() for t in threads):
+                    self.error = "every lane stopped without saying why"  # a fault here, not in a target
+
+    def _watch_heat(self) -> None:
+        """Give up once every target left has been too hot for `heat_wait` seconds."""
+        here = [x for x in self.lanes if x.state != "gone"]
+        if self.over or self.out or not here or not all(x.hot for x in here):
+            self.hot_since = None
+            return
+        now = time.monotonic()
+        self.hot_since = self.hot_since or now
+        if now - self.hot_since >= self.heat_wait:
+            self.too_hot = True
+            self.error = f"every target left stayed too hot for {self.heat_wait:g} s: {', '.join(x.target.name for x in here)}"
+
+    def stop(self) -> None:
+        with self.cond:
+            self.stopped = True
+            self.cond.notify_all()
 
 
 class Cluster:
-    """The scheduler of one Runtime. Its jobs share the members and what is known of them."""
+    """Runs jobs, and remembers how fast each target was at each program."""
 
-    def __init__(self, rt):
-        self.rt = rt
-        self.cv = threading.Condition()
-        self.members: dict[str, _Member] = {}
-        self.unable: dict[tuple[str, str], str] = {}  # (job, member) -> why it cannot run that program
-        self.pace: dict[tuple[str, str], float] = {}  # (job, member) -> seconds per unit of width
+    def __init__(self, runtime):
+        self.rt = runtime
+        self.rates: collections.OrderedDict[tuple[str, str], dict[int, float]] = collections.OrderedDict()
 
-    # -- one job
-
-    def run(self, g: Graph, inputs, p: Policy, parents=()):
-        job = self._open(g, p)
-        c = cut(g)
-        width = 1 if c is None else c[0].extent
-        alone = c is not None and all(d.exact for d in g.dtypes) and self._alone(job, width)
-        if alone:
-            c = None  # reals are always cut, so that their bits do not hang on who is here
-        if c is None:
-            job.waiting = 1
-            pl = self._piece(job, g, width)
-            pl.prefer = alone or ""
-            outs, rec = self.rt._stage(pl, inputs, p, parents)
-            return outs, (rec,)
-        spec, cuts = c
-        shards = [ShardSlice(a, z, self._piece(job, spec.graph_for(z - a), z - a)) for a, z in cuts]
-        inv = None if spec.invariant_graph is None else self._piece(job, spec.invariant_graph, 0)
-        job.waiting = len(shards) + (inv is not None)
-        return self.rt._run_sharded(g, ExecutionPlan([], spec, shards, inv), inputs, p, parents)
+    def _lane(self, board: Board, lane: Lane, spec: ShardSpec, policy, width: int, run: Callable) -> None:
+        b, router = lane.target, self.rt.router
+        g = spec.graph_for(width)
+        try:
+            if why := router.forbids(b, g, policy):
+                return board.join(lane, "gone", why)
+            t = b.probe()
+            if not t.available:
+                return board.join(lane, "gone", t.reason)
+            busy = router.unhealthy(b, replace(t, throttled=False), g)  # heat has a stricter rule, in `take`
+            if not busy and not policy.targets and not lane.rates and self._hopeless(board, lane, spec, g):
+                busy = "rated too slow to help"
+            board.join(lane, "reserve" if busy else "ready", busy or "")
+        except Exception as e:  # a lane must always report, or the job would wait for it
+            return board.join(lane, "gone", f"{type(e).__name__}: {e}"[:500])
+        while lease := board.take(lane):
+            t0 = time.perf_counter()
+            try:
+                parts, tallies = run(b, lease.first, lease.last)
+            except Exception as e:
+                board.fail(lease, f"{type(e).__name__}: {e}"[:500], bool(getattr(e, "retryable", False)))
+            else:
+                board.finish(lease, parts, tallies, time.perf_counter() - t0)
 
     @staticmethod
-    def _piece(job, g, width=1) -> Piece:
-        return Piece(whole(g), None, [], list(job.notes), job, width)
+    def _hopeless(board: Board, lane: Lane, spec: ShardSpec, tile: Graph) -> bool:
+        """Even a first try can cost much: compiling a tile for an FPGA may take longer than the whole job elsewhere."""
+        others = [x.target.estimate(spec.graph) for x in board.lanes if x is not lane and x.state != "gone"]
+        return bool(others) and lane.target.estimate(tile) > HOPELESS * min(others)
 
-    def _cannot(self, g: Graph, b: Backend) -> str | None:
-        with self.cv:
-            m = self.members.get(b.name)
-            return self.unable.get((g.hash, b.name)) if m and m.b is b else None
+    def run(self, spec: ShardSpec, inputs: list[np.ndarray], policy, targets: list[Backend], width: int) -> tuple[Parts, list[Lane]]:
+        """Per-slot partial results in axis order, and what each target did."""
+        N = spec.extent
+        tiles = math.ceil(N / width)
+        graph, tail = spec.graph_for(width), N - (tiles - 1) * width
+        join = joinable(spec)
+        axes = [bd.axis for bd in spec.bindings]
+        arrays = [inputs[bd.index] if bd.kind == "input" else bd.data for bd in spec.bindings]
+        folds = {o.shard_slot: o.reducer for o in spec.outputs if o.kind == "reduce" and o.dtype.exact}
+        moved = sum(a.nbytes for a, ax in zip(arrays, axes) if ax is not None) + sum(o.size * o.dtype.storage.itemsize for o in graph.outputs) * tiles
+        lanes = [Lane(b, dict(self.rates.get((b.name, graph.hash), {})), heat=governor(b.host, None if b.host == "local" else b.heat)) for b in targets]
+        board = Board(tiles, lanes, max(1, int(MAX_LEASE_BYTES / max(1, moved / tiles))), policy.strict, join, float(policy.opt("heat_wait", 600.0)))
+        memo: dict[int, str] = {}
+        guard = threading.Lock()
 
-    def _open(self, g: Graph, p: Policy) -> _Job:
-        r = self.rt.router
-        spare = {p.verify and p.verify.partition("(")[0].strip()} | set(p.exclude)  # a referee may not run what it judges
-        why = {}
-        for n, b in list(r.backends.items()):
-            if n in spare:
-                why[n] = "kept out, as the referee or by the policy"
-            elif b.auto and not b.off_lan and (no := r.forbids(b, g, p) or self._cannot(g, b)):
-                why[n] = no
-        with self.cv:
-            pool = [n for n, b in r.backends.items() if b.auto and not b.off_lan and n not in why]
-            for n in pool:
-                if n not in self.members or self.members[n].b is not r.backends[n]:
-                    self.members[n] = _Member(r.backends[n])
-            now = time.monotonic()
-            if all(self.members[n].lost_until > now for n in pool):
-                for n in pool:  # nobody is left, so asking again can only help
-                    self.members[n].lost_until = self.members[n].seen = 0.0
-            job = _Job(g, 0, pool, now, why)
-            self._refresh(job)
-            if p.opt("repeatable", False) and any(d.kind == "float" for d in g.dtypes):
-                self._one_class(job)
-        return job
+        def name(i: int) -> str:
+            with guard:  # hashed once a job, and only if a remote target needs it
+                if i not in memo:
+                    memo[i] = digest(arrays[i])
+                return memo[i]
 
-    def _one_class(self, job: _Job):
-        """Keep to the class with the most rated speed. Rated, not measured, so
-        that the choice is the same next time."""
-        while any(self.members[n].asking for n in job.pool):
-            self.cv.wait()
-        classes: dict[str, list[str]] = {}
-        for n in job.pool:
-            m = self.members[n]
-            if m.tel and m.tel.available:
-                classes.setdefault(numeric_class(m.b), []).append(n)
-        if classes:
-            best = max(sorted(classes), key=lambda c: sum(1 / max(self.members[n].b.estimate(job.g), 1e-12) for n in classes[c]))
-            job.why.update({n: f"not in the numeric class {best}" for n in job.pool if n not in classes[best]})
-            job.pool = classes[best]
-            job.notes = (f"repeatable: ran only on numeric class {best}",)
+        def run(b: Backend, first: int, last: int):
+            start, stop = first * width, min(N, last * width)
+            short = last == tiles and tail < width
+            widths = [n * width for n in blocks(last - first - short, join)] + [tail] * short
+            if hasattr(b, "run_lease"):
+                notes = []
+                for w in dict.fromkeys(widths):
+                    h = spec.graph_for(w).hash
+                    if why := self.rt.jit.wrong.get((h, b.name)):
+                        raise BackendError(why)
+                    if doubt := self.rt.jit.suspects.get((h, b.name)):
+                        notes.append(doubt)
+                parts, tallies = b.run_lease({w: spec.graph_for(w) for w in widths}, axes, arrays, start, stop, widths, folds, name, width)
+                for t in tallies.values():
+                    t.add(Tally(notes=notes))
+            else:
+                step = self.rt.stepper(policy, b)
+                here = [cut(a, ax, start, stop) for a, ax in zip(arrays, axes)] if len(widths) == 1 else [
+                    a if ax is None else a[(slice(None),) * ax + (slice(start, stop),)] for a, ax in zip(arrays, axes)]
+                parts, tallies = run_tiles(spec.graph_for, axes, here, widths, folds, step, width)
+            return [[(start + at, x) for at, x in slot] for slot in parts], tallies
 
-    # -- members. The lock is held in all of these.
-
-    def _refresh(self, job: _Job):
-        """Ask idle members how they are, without waiting for any."""
-        now = time.monotonic()
-        for n in job.pool:
-            m = self.members[n]
-            if m.idle and not m.asking and m.lost_until <= now and (m.tel is None or now - m.seen > FRESH_S):
-                m.asking = True
-                threading.Thread(target=self._ask, args=(m,), daemon=True, name=f"ocompute-probe-{n}").start()
-
-    def _ask(self, m: _Member):
+        assert 1 <= tail <= width
+        # Daemons: a machine that was beaten to its last lease must not hold the answer up.
+        threads = [threading.Thread(target=self._lane, args=(board, x, spec, policy, width, run), daemon=True, name=f"ocompute-{x.target.name}") for x in lanes]
+        for t in threads:
+            t.start()
         try:
-            t = m.b.probe()
-        except Exception as e:  # a broken driver is a member that is not here
-            t = Telemetry(False, f"{type(e).__name__}: {e}"[:300])
-        with self.cv:
-            m.tel, m.seen, m.asking = t, time.monotonic(), False
-            if not t.available:
-                m.lost, m.lost_until = t.reason, m.seen + LOST_S
-            self.cv.notify_all()
-
-    def _governor(self, m: _Member):
-        b = m.b
-        return governor(b.host, b.heat)
-
-    def _expect(self, job: _Job, pl: Piece, m: _Member) -> tuple[float, bool]:
-        """Seconds this piece should take here, and whether that was measured."""
-        s = self.pace.get((job.g.hash, m.b.name)) if pl.width else None
-        return (s * pl.width, True) if s else (m.b.estimate(pl.stage.graph), False)
-
-    def _alone(self, job: _Job, extent: int) -> str | None:
-        """The fastest member, if the others would only get in its way."""
-        with self.cv:
-            # The first probe of a GPU loads its driver. Without it, a quick weak member would take the whole job.
-            best = min((self.members[n] for n in job.pool), key=lambda m: m.b.estimate(job.g), default=None)
-            self.cv.wait_for(lambda: best is None or best.tel or not best.asking, 2.0)
-            up = [n for n in job.pool if (m := self.members[n]).lost_until <= time.monotonic()
-                  and (m.tel is None or m.tel.available) and not self._governor(m).hot]
-            # Measured against measured or rated against rated: the two do not compare.
-            took = [self.pace.get((job.g.hash, n), 0) * extent for n in up]
-            if not all(took):
-                took = [self.members[n].b.estimate(job.g) for n in up]
-            speed = [1 / max(t, 1e-12) for t in took]
-        if not speed or max(speed) < ALONE * sum(speed) or max(speed) < 1.0:  # a job of over a second stays cut, to yield to heat
-            return None
-        return up[speed.index(max(speed))]
-
-    def _pick(self, pl: Piece, p: Policy) -> _Member:
-        job, g, r = pl.job, pl.stage.graph, self.rt.router
-        with self.cv:
-            while True:
-                if job.error:
-                    raise job.error  # another piece failed for good, so the job has
-                self._refresh(job)
-                now = time.monotonic()
-                here = [m for n in job.pool if (m := self.members[n]).lost_until <= now and n not in pl.barred]
-                up = [m for m in here if m.tel and m.tel.available]
-                if not here:
-                    why = {**job.why, **{n: self.members[n].lost for n in job.pool}, **pl.barred}
-                    raise RoutingError("no member of the cluster can run this:\n  " + "\n  ".join(f"{n}: {w}" for n, w in why.items()))
-                # Heat has a rule of its own below: it is never overridden.
-                well = [m for m in up if job.crowded or not r.unhealthy(m.b, replace(m.tel, throttled=False), g)]
-                if up and not well and not any(m.asking for m in here) and now - job.began >= p.queue_s:
-                    job.crowded, well = True, up
-                    pl.notes.append("every member was over its load, memory or disk limits; ran anyway after queueing")
-                gov = {m.b.name: self._governor(m) for m in well}
-                ready = [m for m in well if gov[m.b.name].ready()]
-                if well and not ready and all(v.hot for v in gov.values()):
-                    job.hot_since = job.hot_since or now
-                    if now - job.hot_since >= (limit := float(p.opt("heat_wait", 600))):
-                        raise TooHotError(f"every member of the cluster stayed too hot for {limit:g} s: {', '.join(gov)}")
-                else:
-                    job.hot_since = None
-                if m := self._choose(job, pl, ready, up):
-                    m.idle = False
-                    job.waiting -= 1
-                    return m
-                # Waiting for a member needs no clock; waiting for heat, a rest or a limit does.
-                resting = len(ready) < len(well) or len(well) < len(up) or any(self.members[n].lost_until > now for n in job.pool)
-                self.cv.wait(TICK_S if resting else FRESH_S)
-
-    def _choose(self, job: _Job, pl: Piece, ready: list[_Member], up: list[_Member]) -> _Member | None:
-        if mine := [m for m in ready if m.b.name == pl.prefer]:
-            return mine[0] if mine[0].idle else None
-        t = {m.b.name: self._expect(job, pl, m) for m in ready}
-        # Not worth even a first try: finding out may itself take long, as compiling for an FPGA does.
-        whole_job = min((m.b.estimate(job.g) for m in up if not self._governor(m).hot), default=float("inf"))
-        ready = [m for m in ready if t[m.b.name][1] or t[m.b.name][0] <= HOPELESS * whole_job]
-        for m in sorted((m for m in ready if m.idle), key=lambda m: t[m.b.name][0]):
-            mine, measured = t[m.b.name]
-            rest = [s for n, (s, known) in t.items() if known and n != m.b.name]
-            # Near the end a slow member would hold everyone up: leave it to the others.
-            if measured and rest and min(rest) < mine and mine > (job.waiting + len(rest)) / sum(1 / s for s in rest):
-                continue
-            return m
-        return None
-
-    # -- one piece, on as many members as it takes
-
-    def stage(self, pl: Piece, inputs, p: Policy, parents, extra_counters=None):
-        job = pl.job
-        try:
-            while True:
-                m = self._pick(pl, p)
-                name, ran = m.b.name, 0.0
-                try:
-                    outs, rec = self.rt._stage(replace_target(pl, m.b), inputs, replace(p, strict=True), parents, extra_counters)
-                    ran = rec.wall_s
-                    # A first run also warms the driver, so it says little about the pace.
-                    if pl.width and rec.cached and not dict(rec.counters).get("remote_compile_s"):
-                        s = max(ran, 1e-9) / pl.width
-                        with self.cv:
-                            old = self.pace.get((job.g.hash, name))
-                            self.pace[job.g.hash, name] = s if old is None else (old + s) / 2
-                            while len(self.pace) > 4096:
-                                self.pace.pop(next(iter(self.pace)))
-                    return outs, rec
-                except (BackendError, IRError) as e:
-                    said = str(e)[:300]
-                    pl.notes.append(f"moved on from {name}: {said}")
-                    with self.cv:
-                        job.waiting += 1
-                        pl.returned += self._governor(m).too_hot()
-                        if self._governor(m).hot and pl.returned < 4:
-                            continue  # it stopped to cool, so it is neither lost nor unable
-                        pl.barred[name] = said
-                        if getattr(e, "retryable", False) or getattr(e.__cause__, "retryable", False):
-                            m.lost, m.lost_until, m.tel = said, time.monotonic() + LOST_S, None
-                        elif name in job.pool:  # it cannot run this program, but may run others
-                            job.pool = [n for n in job.pool if n != name]
-                            job.why[name] = said
-                            self.unable[job.g.hash, name] = said
-                            while len(self.unable) > 4096:
-                                self.unable.pop(next(iter(self.unable)))
-                finally:
-                    with self.cv:
-                        m.idle = True
-                        self._governor(m).ready(ran)
-                        self.cv.notify_all()
-        except BaseException as e:
-            with self.cv:
-                job.error = job.error or e
-                self.cv.notify_all()
-            raise
+            board.wait(threads)
+        finally:
+            board.stop()
+        if board.too_hot:
+            raise TooHotError(board.error)
+        if board.error:
+            raise BackendError(board.error)
+        with board.cond:
+            for lane in lanes:
+                if lane.rates:
+                    self.rates[lane.target.name, graph.hash] = dict(lane.rates)
+            while len(self.rates) > 1024:
+                self.rates.popitem(last=False)
+            results = sorted(board.results, key=lambda r: r[0])
+        return [[p for _, parts in results for p in parts[slot]] for slot in range(len(graph.outputs))], lanes
 
 
-def replace_target(pl: Piece, b: Backend) -> Placement:
-    return Placement(pl.stage, b, [], list(pl.notes))
-
-
-__all__ = ["Cluster", "Piece", "cut", "numeric_class"]
+__all__ = ["Cluster", "tile_width", "MAX_TILES"]

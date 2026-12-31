@@ -11,6 +11,8 @@ Capability-, thermal-, latency-, and budget-aware scheduler that decides *where*
 - Enforce thermal and load admission thresholds on local machines (shedding or queueing work away from hot laptops onto desktop workstations, attached FPGAs, or opt-in cloud burst nodes).
 - Partition large pipeline, data-parallel, or associative map-reduce stages across multi-target topologies (`pipeline(...)` and `shard(...)`), weighted evenly, by throughput (`weights=speed`), or by probed free memory (`weights=memory`), while capping shards to each target's memory headroom. [partial: inside a single WebRTC browser ring, peers still run pipeline stages rather than in-ring allreduce]
 
+- Let targets pull tiles at their own pace (`cluster(...)`): see [cluster-scheduling](../behaviors/cluster-scheduling.md).
+
 ## Interfaces
 - **exposes:** `route(ir_graph, policy) -> ExecutionPlan` mapping each stage to concrete target endpoints and transport links.
 - **depends on:** [ir](ir.md) cost metadata and live telemetry from [backends](backends.md).
