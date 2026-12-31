@@ -68,7 +68,7 @@ class CpuBackend(Backend):
         super().__init__()
         self.cc = None if oracle else (shutil.which("clang") or shutil.which("cc"))
         self.label = "cpu-c-jit" if self.cc else "cpu-numpy"
-        self.workers = os.cpu_count() or 1
+        self.workers = max(1, int(os.environ.get("OCOMPUTE_THREADS") or os.cpu_count() or 1))
         self.pool = cf.ThreadPoolExecutor(self.workers, thread_name_prefix="ocompute-cpu")
         self.dir = tempfile.TemporaryDirectory(prefix="ocompute-")
         self.device = f"cpu ({platform.machine()}, {self.workers} cores)"
