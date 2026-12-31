@@ -96,10 +96,6 @@ class _Mac:
         buf = (ctypes.c_uint64 * 12)()  # rusage_info_v0: a uuid, then ten counters, of which this is the eighth
         return 0 if self.lib.proc_pid_rusage(pid, 0, ctypes.byref(buf)) else buf[9]
 
-    def relieve(self) -> None:
-        """macOS keeps large freed blocks for reuse, and counts them. Ask for them back."""
-        self.lib.malloc_zone_pressure_relief(None, ctypes.c_size_t(0))
-
 
 class _Linux:
     @staticmethod
@@ -117,9 +113,6 @@ class _Linux:
 
     def footprint(self, pid: int) -> int:
         return self._kib(f"/proc/{pid}/status", "VmRSS", "VmSwap") or 0
-
-    def relieve(self) -> None:
-        pass
 
 
 _os: _Mac | _Linux | None = None
@@ -197,11 +190,7 @@ def _look_after_runs():
                 _watching = False
                 return
             trend = trend or Trend(limit(), reserve())
-            why = trend.verdict(footprint() - _base, available(), time.monotonic())
-            if why and not all(r.why for r in _runs):  # do not stop work for memory that it has already freed
-                _system().relieve()
-                why = trend.verdict(footprint() - _base, available(), time.monotonic())
-            if why:
+            if why := trend.verdict(footprint() - _base, available(), time.monotonic()):
                 for r in _runs:
                     r.why = r.why or why
             for r in _runs:

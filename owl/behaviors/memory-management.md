@@ -23,5 +23,6 @@ Keeping ocompute's own work from taking the memory that the rest of the machine 
 
 ## Limits
 - One kernel is never interrupted, and nor is a batch of kernels already given to the GPU.
+- macOS keeps some large freed blocks for reuse and goes on counting them, so CPU work near its limit can be stopped a little early. Starting Python with `MallocLargeCache=0` avoids that.
 - CUDA counts the device's memory before a program starts, not while it runs. [partial: never run on a real NVIDIA GPU]
 - A browser tab is bound by its own quota of bytes, not by this.

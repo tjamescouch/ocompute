@@ -162,20 +162,6 @@ def test_a_runaway_is_stopped_and_its_memory_comes_back(monkeypatch):
     rt.close()
 
 
-def test_work_is_not_stopped_for_what_it_has_freed(monkeypatch):
-    """macOS counts large freed blocks until it is asked for them."""
-    held = [2 * GB]
-    fake = types.SimpleNamespace(footprint=lambda pid: held[0], available=lambda: 64 * GB, relieve=lambda: held.__setitem__(0, 0))
-    monkeypatch.setattr(memory, "_os", fake)
-    monkeypatch.setattr(memory, "CHECK_S", 0.01)
-    monkeypatch.setenv("OCOMPUTE_MEMORY", "1G")
-    with memory.watch():
-        memory._base = 0
-        time.sleep(0.1)
-        memory.checkpoint()
-    assert held == [0]
-
-
 def test_a_far_machine_may_still_take_it(monkeypatch):
     monkeypatch.setenv("OCOMPUTE_MEMORY", "600M")
     leaky, far = Leaky("leaky"), Toy("far")
