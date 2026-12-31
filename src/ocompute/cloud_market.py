@@ -335,6 +335,8 @@ class ComputeShareExchange:
                 raise KeyError("Unknown host_id or shard_id")
             if shard.status == "VERIFIED":
                 return {"accepted": False, "reason": "already_verified"}
+            if shard.leased_by != host_id or shard.lease_expires_at <= ts or shard.status not in ("LEASED", "QUORUM_WAIT"):
+                return {"accepted": False, "settled": False, "reason": "not_leased"}
 
             job = self.jobs[shard.job_id]
 

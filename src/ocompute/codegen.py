@@ -741,7 +741,7 @@ class _Body:
         return D.convert(t, x)
 
     def saturate(self, s: DType, d: DType, x: str) -> str:
-        """Real `x` to the nearest word of `d`, toward zero; NaN to 0."""
+        """Saturate real `x` into `d` after truncation toward zero; NaN to 0."""
         D, n = self.D, d.bits - (d.kind != "uint")
         lo = -(2**n) if d.kind != "uint" else 0
         e = D.cond(D.nan(x), D.literal(d, 0), D.convert(D.type(d), x))

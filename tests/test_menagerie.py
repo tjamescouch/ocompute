@@ -210,6 +210,12 @@ def test_menagerie_end_to_end_markdown_report(tmp_path):
     assert rc == 0
     report = out_md.read_text(encoding="utf-8")
     assert "## Summary Latency & Verification Table (Warm Median)" in report
-    assert report.count("`AGREE`") >= 12
+    # CPU and shard(cpu, k=4) always run; Metal and FPGA add two more AGREEs each when present.
+    assert report.count("`AGREE`") >= 8
     assert report.count("`DISAGREE`") == 4
+    for line in report.splitlines():
+        if "`cpu`" in line or "`shard(cpu, k=4)`" in line:
+            assert "**AGREE**" in line
+        if "`broken`" in line:
+            assert "**DISAGREE**" in line
     assert "$$" in report and "```sel" in report

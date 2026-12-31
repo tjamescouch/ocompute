@@ -60,7 +60,7 @@ def _reduce(op: str, d: DType, a: np.ndarray, axes) -> np.ndarray:
 
 
 def _saturate(x: np.ndarray, d: DType) -> np.ndarray:
-    """Whole f64 values to the nearest word that `d` has; NaN to 0."""
+    """A whole f64 value to the word that `d` has, saturating at the ends; NaN to 0."""
     signed = d.kind != "uint"
     lo, hi = (-(1 << (d.bits - 1)), (1 << (d.bits - 1)) - 1) if signed else (0, (1 << d.bits) - 1)
     low, high = x <= float(lo), x >= float(hi + 1)

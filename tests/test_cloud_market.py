@@ -163,6 +163,30 @@ class ComputeShareMarketTests(unittest.TestCase):
         lease2 = ex.lease_shard("studio-m3", now=127.0)
         self.assertEqual(lease2["shard_id"], lease1["shard_id"])
 
+    def test_result_without_a_live_lease_is_refused(self):
+        ex = ComputeShareExchange(fee_bps=1000)
+        ex.deposit("buyer", 5 * MICRO_PER_CREDIT)
+        ex.register_host("honest", "h", "apple-metal", "Mac")
+        ex.register_host("thief", "t", "nvidia-cuda", "GPU")
+        job = ex.submit_job(
+            buyer_account="buyer",
+            op="gf_p_mac",
+            shard_payloads=[{"params": {"p": 997, "scale": 3, "bias": 1}, "data": [4, 5, 6]}],
+            payout_per_shard_micro=200_000,
+            verification="exact",
+        )
+        lease = ex.lease_shard("honest", now=1.0)
+        out = sum(((x * 3 + 1) % 997) for x in [4, 5, 6]) % 997
+        stolen = ex.submit_result("thief", lease["shard_id"], out, kernel_ms=0.0, now=1.1)
+        self.assertFalse(stolen["accepted"])
+        self.assertEqual(stolen["reason"], "not_leased")
+        self.assertEqual(ex.balance("t"), 0)
+        self.assertEqual(ex.shards[lease["shard_id"]].status, "LEASED")
+        settled = ex.submit_result("honest", lease["shard_id"], out, kernel_ms=0.0, now=1.2)
+        self.assertTrue(settled["settled"])
+        self.assertEqual(ex.balance("h"), 200_000)
+        self.assertEqual(job.remaining_escrow_micro, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
