@@ -11,6 +11,7 @@ from typing import Callable, Sequence
 import numpy as np
 
 from .backends.base import Backend, BackendError
+from .cluster import Cluster, Piece
 from .interp import _ufunc2
 from .ir import DType, Graph, IRError, dtype_of, infer_dtype, trace, wire_name
 from .jit import Jit
@@ -66,6 +67,7 @@ class Runtime:
     def __init__(self, backends: Sequence[Backend] | None = None, hot_after: int = 8):
         self.router = Router({})
         self.jit = Jit(hot_after)
+        self.cluster = Cluster(self)
         for b in default_backends() if backends is None else backends:
             self.register(b)
 
@@ -81,6 +83,8 @@ class Runtime:
     # -- one stage, with fallback
 
     def _stage(self, pl, inputs, p: Policy, parents, extra_counters: dict | None = None) -> tuple[list[np.ndarray], Record]:
+        if isinstance(pl, Piece):  # its target is whichever member is free
+            return self.cluster.stage(pl, inputs, p, parents, extra_counters)
         notes, g = list(pl.notes), pl.stage.graph
         tries = [pl.target, *([] if p.strict else pl.fallbacks)]
         for i, b in enumerate(tries):
@@ -151,6 +155,8 @@ class Runtime:
     def run_encoded(self, g: Graph, inputs: list[np.ndarray], policy, parents=()) -> tuple[list[np.ndarray], tuple[Record, ...]]:
         """Arrays in storage form in and out."""
         p = parse_via(policy)
+        if p.cluster and not p.targets:
+            return self.cluster.run(g, inputs, p, parents)
         plan = self.router.route(g, p)
         if plan.shard_spec is not None:
             return self._run_sharded(g, plan, inputs, p, parents)

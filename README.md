@@ -29,6 +29,7 @@ The function never says where it runs. `f.on(...)` does:
 | `via` | Meaning |
 |---|---|
 | `auto` | the healthy target with the lowest estimated time |
+| `cluster` | everything at hand as if it were one machine; you name no hardware |
 | `metal`, `cpu`, `cuda`, `fpga` | that one, falling back with a note in the Witness |
 | `(metal, strict=true)` | that one or an error |
 | `(fpga, verify=metal)` | run on one, check on the other |
@@ -97,6 +98,19 @@ rounding alone could tip a result either way (a comparison at a tie, say) the ch
 - A real cast to an integer or fixed-point carrier goes to the nearest value that fits, and NaN goes to 0. Integer casts wrap.
 - WebGPU lets a browser assume that NaN and infinity never happen. Tests, `min`, `max` and casts here look at the bits instead, but arithmetic is up to the browser.
 
+**Cluster.** `via="cluster"` cuts a job by its own size and lets every healthy target pull pieces as it finishes them, so a fast
+one does more and a lost one's work moves on. The pieces do not depend on which machines are there. Exact carriers therefore give the same bits on any
+mix. Reals can differ in the last bits between kinds of hardware; `cluster(repeatable=true)` keeps to one kind. Rented machines and browser tabs do not
+join. Checked with unlike CPU workers on one machine, not yet with a GPU among them.
+
+**Heat.** Each host reports calm, warm or hot, without admin rights: macOS thermal pressure, Linux sensors and throttle counters, `nvidia-smi`. A warm
+host rests between cluster pieces for as long as it worked. A hot one gets no new work until it is calm, and long loops pause between kernels. If every host stays hot for
+`heat_wait` seconds (600) the job fails instead of running anyway. A single kernel is never interrupted, and a host with no readings is not managed.
+Tested with faked readings only.
+
+**Jobs.** `python3 -m ocompute.mcp` lets an MCP client such as Claude submit jobs: a graph, or an expression like `(a @ b + a).sum(0)` that is parsed
+and never evaluated as Python. `ocompute.jobs.handle` is the same queue for an HTTP server to mount at `/jobs`, behind a bearer key. Jobs live in memory, so a restart loses them.
+
 **Browser ring.** `print(oc.browser_ring())`, then open that address in a few tabs. The local server only
 introduces the tabs and feeds the first one; tensors between stages go from tab to tab. Pass
 `host="<your LAN address>"` for other machines. Browsers offer WebGPU only on localhost or https, so give
@@ -138,11 +152,14 @@ Version 0.1: names may still change. See [owl/product.md](owl/product.md) for th
   - [omni-jit](owl/components/omni-jit.md) — Tiered multi-target JIT compiler (Metal, CUDA, two-tier FPGA overlay, WGSL, CPU SWAR)
   - [fabric-router](owl/components/fabric-router.md) — Capability-, thermal-, and cost-aware heterogeneous scheduler
   - [backends](owl/components/backends.md) — Uniform execution contract across LAN nodes, FPGAs, cloud burst runtimes, and WebRTC browser rings
+  - [cluster](owl/components/cluster.md) — Unlike machines used as one
+  - [jobs](owl/components/jobs.md) — Job queue, HTTP handler and MCP server
   - [witness-monad](owl/components/witness-monad.md) — Composable monadic Witness wrapper for `sel` integration
 - **Behaviors:**
   - [jit-and-dispatch](owl/behaviors/jit-and-dispatch.md)
   - [data-parallel-sharding](owl/behaviors/data-parallel-sharding.md)
   - [browser-ring-execution](owl/behaviors/browser-ring-execution.md)
+  - [thermal-management](owl/behaviors/thermal-management.md)
   - [cross-hardware-verification](owl/behaviors/cross-hardware-verification.md)
 - **Constraints:** [owl/constraints.md](owl/constraints.md)
 

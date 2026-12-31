@@ -14,7 +14,7 @@ import weakref
 
 import numpy as np
 
-from .. import swar
+from .. import swar, thermal
 from ..codegen import Kernel, Program, lower
 from ..interp import evaluate
 from ..ir import Graph, f16
@@ -41,6 +41,7 @@ def run_program(p: Program, inputs, alloc, call) -> list:
     def walk(steps):
         for s in steps:
             if isinstance(s, Kernel):
+                thermal.checkpoint()
                 env[s.write] = call(s, [env[r] for r in s.reads], env[s.write])
             else:
                 need_t = _reads_counter(s.body, s.counter)

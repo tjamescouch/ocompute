@@ -19,7 +19,7 @@ import time
 
 from .. import wire
 from ..ir import Graph
-from .base import Artifact, Backend, BackendError, RawResult, Telemetry
+from .base import PROTOCOL, Artifact, Backend, BackendError, RawResult, Telemetry
 
 
 class _Pipe:
@@ -102,17 +102,55 @@ class RemoteBackend(Backend):
 
     def __init__(self, name: str, command: list[str], timeout: float = 600.0, target: str | None = None):
         super().__init__()
-        self.name = self.label = name
+        self.name = self.label = self.host = name
+        self.numeric: dict = {}  # how the far side rounds, once it has been probed
+        self._heat: tuple[int | None, str] = (None, "not heard from yet")
+        self._heard = float("-inf")
+        self._asking = False
         self.pipe, self.timeout, self.target = _Pipe(command), timeout, target
         self._seen: tuple[float, Telemetry] | None = None
 
+    def _talk(self, head: dict, arrays=(), timeout: float = 60.0) -> tuple[dict, list]:
+        """One exchange with a worker that speaks as we do. Every reply says how hot it is."""
+        h, outs = self.pipe.ask(head, arrays, timeout)
+        if (theirs := h.get("protocol", 1)) != PROTOCOL:
+            self.pipe.close()
+            raise BackendError(f"{self.name} speaks worker protocol {theirs} and this side speaks {PROTOCOL}; install the same version of ocompute on both")
+        self._heat, self._heard = (h.get("heat"), f"{self.name}: {h.get('heat_source')}"), time.monotonic()
+        return h, outs
+
+    def heat(self) -> tuple[int | None, str]:
+        """The far machine's heat as last heard. Asks again only if the line is
+        open and idle, and never waits: a busy worker watches its own heat."""
+        proc = self.pipe.proc
+        if time.monotonic() - self._heard > 1 and not self._asking and proc and proc.poll() is None:
+            self._asking = True
+
+            def ask():
+                try:
+                    if self.lock.acquire(blocking=False):
+                        try:
+                            if self.pipe.proc is proc:
+                                self._talk({"op": "probe"}, timeout=20)
+                        except BackendError as e:
+                            self._heat = None, f"{self.name}: {e}"
+                        finally:
+                            self.lock.release()
+                finally:
+                    self._asking = False
+
+            threading.Thread(target=ask, name="ocompute-heat", daemon=True).start()
+        return self._heat
+
     def probe(self) -> Telemetry:
         with self.lock:
-            if self._seen and time.monotonic() - self._seen[0] < 5:
+            if self._seen and time.monotonic() - self._seen[0] < (0.5 if self._seen[1].throttled else 5):
                 return self._seen[1]
             try:
-                h, _ = self.pipe.ask({"op": "probe"}, timeout=20)
-                t = Telemetry(True, "", f"{self.name} ({', '.join(h['targets'])})", h["load"], h["mem_free"], h["disk_free"], h["throttled"])
+                h, _ = self._talk({"op": "probe"}, timeout=20)
+                self.numeric = h.get("numeric") or {}
+                t = Telemetry(True, "", f"{self.name} ({', '.join(h['targets'])})", h["load"], h["mem_free"], h["disk_free"], h["throttled"],
+                              *self._heat)
             except (BackendError, KeyError) as e:
                 t = Telemetry(False, f"no worker: {e}")
             self._seen = (time.monotonic(), t)
@@ -126,10 +164,10 @@ class RemoteBackend(Backend):
 
     def _ask(self, art, inputs, timeout) -> RawResult:
         with self.lock:
-            h, outs = self.pipe.ask({"op": "run", "graph": art.source, "hash": art.ir_hash, "target": self.target}, inputs, timeout)
+            h, outs = self._talk({"op": "run", "graph": art.source, "hash": art.ir_hash, "target": self.target}, inputs, timeout)
         if not h.get("ok"):
             raise BackendError(f"{self.name}: {h.get('error')}", retryable=bool(h.get("retryable")))
-        c = {"remote_wall_s": round(h["wall_s"], 6), **h["counters"]}
+        c = {"remote_wall_s": round(h["wall_s"], 6), "remote_compile_s": round(h["compile_s"], 6), **h["counters"]}
         return RawResult(outs, h["kernel_s"], f"{self.name}: {h['device']}", h["precision"], c, h["notes"], f"{self.name}/{h['label']}")
 
     def close(self):
