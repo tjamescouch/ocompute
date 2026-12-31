@@ -210,6 +210,13 @@ def test_menagerie_end_to_end_markdown_report(tmp_path):
     assert rc == 0
     report = out_md.read_text(encoding="utf-8")
     assert "## Summary Latency & Verification Table (Warm Median)" in report
-    assert report.count("`AGREE`") >= 12
+    rt = Runtime()
+    try:
+        has_metal = rt.router.backends["metal"].probe().available
+        has_fpga = bool(shutil.which("iverilog")) and rt.router.backends["fpga"].probe().available
+    finally:
+        rt.close()
+    expected_agree = 8 + (4 if has_metal else 0) + (1 if has_fpga else 0)
+    assert report.count("`AGREE`") >= expected_agree
     assert report.count("`DISAGREE`") == 4
     assert "$$" in report and "```sel" in report
