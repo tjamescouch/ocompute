@@ -93,3 +93,52 @@ def test_end_to_end_poll_and_complete_shard() -> None:
         assert res.tier == "ps5-webgl2"
     finally:
         srv.stop()
+
+
+def test_apple_hig_coordinator_surface_and_throttle_segments() -> None:
+    srv = PS5CoordinatorServer(bind_host="127.0.0.1", port=0, initial_throttle=0.40)
+    srv.start()
+    try:
+        port = srv._httpd.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(base + "/", timeout=5) as r:
+            html = r.read().decode("utf-8")
+        # UI_VERSION=16 must appear within the first 16 KB for check_ps5_lan.py compatibility
+        assert f"const UI_VERSION = {PS5_UI_VERSION};" in html[:4096]
+        # Apple HIG typography, automatic light/dark mode, frosted header, 3-segment pill, Add a Device & Details disclosure
+        assert "-apple-system, BlinkMacSystemFont" in html
+        assert "prefers-color-scheme: dark" in html
+        assert "blur(20px)" in html
+        for seg_label in ("Quiet", "Balanced", "Max Speed"):
+            assert seg_label in html
+        assert "Add a Device" in html
+        assert "<summary>Details</summary>" in html
+        assert "yMin = 0.0" in html and "yMax" in html
+
+        # Verify Quiet (0.40), Balanced (0.70), Max Speed (1.00) POST /api/throttle round-trip
+        for val in (0.40, 0.70, 1.00):
+            treq = urllib.request.Request(
+                base + "/api/throttle",
+                data=json.dumps({"throttle": val}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(treq, timeout=5) as tr:
+                resp = json.loads(tr.read().decode("utf-8"))
+            assert resp["ok"] is True and abs(resp["throttle"] - val) < 1e-6
+    finally:
+        srv.stop()
+
+
+def test_one_command_cli_onboarding_three_line_status(capsys, monkeypatch) -> None:
+    import ocompute.__main__ as cli
+
+    monkeypatch.setattr(cli, "_probe_existing_hub", lambda lan_ip: (f"http://{lan_ip}", {"ui_version": 16, "throttle": 0.70}))
+    monkeypatch.setattr(cli, "detect_primary_lan_ip", lambda: "10.0.0.133")
+    monkeypatch.setattr(cli, "friendly_host_name", lambda: "Mac Studio")
+    rc = cli.main([])
+    assert rc == 0
+    lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln.strip()]
+    assert len(lines) == 3
+    assert "oCompute is" in lines[0] and "Mac Studio" in lines[0]
+    assert "http://10.0.0.133" in lines[1]

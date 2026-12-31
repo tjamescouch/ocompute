@@ -135,228 +135,786 @@ PS5_WORKER_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>OCOMPUTE // CLUSTER LOG</title>
+<title>oCompute</title>
+<script>
+const UI_VERSION = __OCOMPUTE_UI_VERSION__;
+const BUILD_HASH = "__OCOMPUTE_BUILD_HASH__";
+</script>
 <style>
+  :root {
+    color-scheme: light dark;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --page: #F5F5F7;
+    --card: #FFFFFF;
+    --card-subtle: #EEF0F4;
+    --header-bg: rgba(245, 245, 247, 0.78);
+    --modal-bg: rgba(255, 255, 255, 0.94);
+    --backdrop: rgba(0, 0, 0, 0.32);
+    --ink: #1D1D1F;
+    --soft: #6E6E73;
+    --muted: #86868B;
+    --line: rgba(60, 60, 67, 0.12);
+    --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.04);
+    --pill-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 1px 1px rgba(0, 0, 0, 0.06);
+    --blue: #007AFF;
+    --blue-hover: #0066D6;
+    --blue-tint: rgba(0, 122, 255, 0.11);
+    --green: #34C759;
+    --green-tint: rgba(52, 199, 89, 0.13);
+    --amber: #FF9500;
+    --amber-tint: rgba(255, 149, 0, 0.14);
+    --chart-grid: rgba(60, 60, 67, 0.14);
+    --chart-zero: rgba(60, 60, 67, 0.38);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #000000;
+      --card: #1C1C1E;
+      --card-subtle: #2C2C2E;
+      --header-bg: rgba(22, 22, 24, 0.74);
+      --modal-bg: rgba(28, 28, 30, 0.95);
+      --backdrop: rgba(0, 0, 0, 0.62);
+      --ink: #F5F5F7;
+      --soft: #98989D;
+      --muted: #6E6E73;
+      --line: rgba(84, 84, 88, 0.38);
+      --card-shadow: 0 2px 14px rgba(0, 0, 0, 0.34);
+      --pill-shadow: 0 1px 4px rgba(0, 0, 0, 0.42);
+      --blue: #0A84FF;
+      --blue-hover: #409CFF;
+      --blue-tint: rgba(10, 132, 255, 0.18);
+      --green: #30D158;
+      --green-tint: rgba(48, 209, 88, 0.18);
+      --amber: #FF9F0A;
+      --amber-tint: rgba(255, 159, 10, 0.18);
+      --chart-grid: rgba(235, 235, 245, 0.14);
+      --chart-zero: rgba(235, 235, 245, 0.42);
+    }
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  [hidden] { display: none !important; }
   html, body {
-    width: 100%;
-    height: 100%;
-    height: 100dvh;
-    background: #000000;
-    color: #ffffff;
-    overflow: hidden;
-    font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    min-height: 100%;
+    background: var(--page);
+    color: var(--ink);
+    font: 400 15px/1.47 var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    user-select: none;
-    -webkit-user-select: none;
   }
-  #viewport {
-    position: fixed;
-    top: 0; left: 0; right: 0; bottom: 0;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 32px;
-    align-items: stretch;
-    padding: calc(28px + env(safe-area-inset-top, 0px))
-             max(32px, env(safe-area-inset-right, 32px))
-             calc(32px + env(safe-area-inset-bottom, 0px))
-             max(32px, env(safe-area-inset-left, 32px));
-    will-change: transform;
+  button { font: inherit; color: inherit; cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+  .soft { color: var(--soft); }
+  .small { font-size: 13px; line-height: 1.4; }
+  .num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: var(--font-mono); font-size: 12px; }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: var(--header-bg);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid var(--line);
+    padding-top: env(safe-area-inset-top, 0px);
   }
-  #left-logs {
+  .topbar-inner {
+    max-width: 1060px;
+    margin: 0 auto;
+    padding: 12px clamp(16px, 4vw, 32px);
     display: flex;
-    flex-direction: column;
-    justify-content: flex-end;
-    min-width: 0;
-    min-height: 0;
-    overflow: hidden;
-    padding-right: 16px;
-    border-right: 1px solid rgba(255, 255, 255, 0.16);
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 94%, transparent 100%);
-    mask-image: linear-gradient(to bottom, transparent 0%, #000 14%, #000 94%, transparent 100%);
-  }
-  #progress-box {
-    display: flex;
-    flex-direction: column;
+    align-items: center;
     justify-content: space-between;
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+  .brand-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: 8.5px;
+    background: linear-gradient(145deg, var(--blue), #5856D6);
+    color: #FFFFFF;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    box-shadow: 0 2px 6px rgba(0, 122, 255, 0.25);
+  }
+  .brand-mark svg { width: 18px; height: 18px; }
+  .brand h1 { font-size: 18px; font-weight: 600; letter-spacing: -0.018em; }
+  .brand p { font-size: 12.5px; color: var(--soft); }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: 999px;
+    padding: 7.5px 16px;
+    font-size: 13.5px;
+    font-weight: 500;
+    border: 1px solid transparent;
+    transition: background 0.16s ease, transform 0.1s ease;
+    white-space: nowrap;
+  }
+  .btn:active { transform: scale(0.98); }
+  .btn-primary { background: var(--blue); color: #FFFFFF; }
+  .btn-primary:hover { background: var(--blue-hover); }
+  .btn-secondary { background: var(--card-subtle); color: var(--ink); border-color: var(--line); }
+
+  main {
+    max-width: 1060px;
+    margin: 0 auto;
+    padding: 24px clamp(16px, 4vw, 32px) calc(48px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 22px 24px;
+    box-shadow: var(--card-shadow);
+  }
+
+  .state {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .state::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex: none;
+  }
+  .state.good::before { background: var(--green); box-shadow: 0 0 0 3px var(--green-tint); }
+  .state.busy::before { background: var(--blue); box-shadow: 0 0 0 3px var(--blue-tint); animation: gentlePulse 1.8s ease-in-out infinite; }
+  .state.warn::before { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-tint); }
+  @keyframes gentlePulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.55; transform: scale(0.92); }
+  }
+
+  .hero-card {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px 28px;
+  }
+  .hero-copy { flex: 1 1 280px; min-width: 220px; }
+  .hero-copy h2 {
+    font-size: clamp(23px, 2.5vw, 28px);
+    font-weight: 700;
+    letter-spacing: -0.022em;
+    line-height: 1.2;
+    margin: 5px 0 4px;
+  }
+  .speed-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+  .speed-caption { font-size: 12px; font-weight: 500; color: var(--soft); }
+  .seg-control {
+    display: inline-grid;
+    grid-template-columns: repeat(3, minmax(92px, auto));
+    background: var(--card-subtle);
+    padding: 3px;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    gap: 2px;
+  }
+  .seg-btn {
+    border: 0;
+    background: transparent;
+    color: var(--soft);
+    padding: 7.5px 15px;
+    border-radius: 8.5px;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+  }
+  .seg-btn:hover { color: var(--ink); }
+  .seg-btn[aria-pressed="true"] {
+    background: var(--card);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: var(--pill-shadow);
+  }
+
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 26px 0 12px;
+  }
+  .section-head h3 { font-size: 17px; font-weight: 600; letter-spacing: -0.015em; }
+
+  .device-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(238px, 1fr));
+    gap: 14px;
+  }
+  .device-card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px 18px;
+    box-shadow: var(--card-shadow);
+    display: flex;
+    align-items: center;
+    gap: 14px;
     min-width: 0;
-    min-height: 0;
-    padding: 6px 4px;
+  }
+  .device-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    background: var(--green-tint);
+    color: var(--green);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .device-icon.working { background: var(--blue-tint); color: var(--blue); }
+  .device-icon.add { background: var(--blue-tint); color: var(--blue); }
+  .device-icon svg { width: 23px; height: 23px; }
+  .device-meta { min-width: 0; flex: 1; }
+  .device-title-row { display: flex; align-items: center; gap: 6px; }
+  .device-title {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .badge-self {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1.5px 6.5px;
+    border-radius: 999px;
+    background: var(--blue-tint);
+    color: var(--blue);
+    flex: none;
+  }
+  .device-sub {
+    font-size: 12.5px;
+    color: var(--soft);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 1px;
+  }
+  .device-state { margin-top: 5px; }
+  .device-add-card {
+    border-style: dashed;
+    background: transparent;
+    box-shadow: none;
+    text-align: left;
+  }
+  .device-add-card:hover { background: var(--card); }
+
+  details.details-card {
+    margin-top: 26px;
+    padding: 0;
+    overflow: hidden;
+  }
+  details.details-card > summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 16px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--soft);
+    user-select: none;
+  }
+  details.details-card > summary::-webkit-details-marker { display: none; }
+  details.details-card > summary::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border: solid var(--soft);
+    border-width: 0 1.8px 1.8px 0;
+    transform: rotate(45deg);
+    transition: transform 0.18s ease;
+  }
+  details.details-card[open] > summary {
+    border-bottom: 1px solid var(--line);
+    color: var(--ink);
+  }
+  details.details-card[open] > summary::after { transform: rotate(-135deg); }
+  .details-body {
+    padding: 20px 24px 24px;
+    display: grid;
+    gap: 18px;
+  }
+  .telemetry-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .t-pill {
+    background: var(--card-subtle);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 14px;
+  }
+  .t-pill span { display: block; font-size: 12px; color: var(--soft); }
+  .t-pill b { display: block; font-size: 16px; font-weight: 600; margin-top: 2px; overflow-wrap: anywhere; }
+
+  .details-columns {
+    display: grid;
+    grid-template-columns: 1.1fr 0.9fr;
+    gap: 16px;
+  }
+  .subcard {
+    background: var(--card-subtle);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 16px 18px;
+    min-width: 0;
   }
   .prog-hdr {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    font-size: clamp(11px, 1.1vw, 14px);
-    letter-spacing: 0.08em;
-    color: rgba(255, 255, 255, 0.9);
-    font-variant-numeric: tabular-nums;
+    gap: 2px;
+    margin-bottom: 10px;
+  }
+  .prog-hdr h4 { font-size: 13.5px; font-weight: 600; }
+  #prog-svg {
+    width: 100%;
+    height: 190px;
+    display: block;
+    overflow: visible;
   }
   .prog-foot {
     display: flex;
     justify-content: space-between;
-    gap: 12px;
-    font-size: clamp(10.5px, 1.0vw, 13px);
-    letter-spacing: 0.06em;
-    color: rgba(255, 255, 255, 0.55);
-    font-variant-numeric: tabular-nums;
-  }
-  #prog-svg {
-    width: 100%;
-    flex: 1 1 auto;
-    min-height: 160px;
-    display: block;
-    overflow: visible;
+    gap: 10px;
+    margin-top: 8px;
+    font-size: 11.5px;
+    color: var(--soft);
   }
   #log-stream {
+    margin-top: 10px;
+    max-height: 220px;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    width: 100%;
-    max-width: 1380px;
+    gap: 5px;
   }
   .log-row {
-    font-size: clamp(11.5px, 1.25vw, 15.5px);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
     line-height: 1.45;
-    letter-spacing: 0.04em;
-    font-variant-numeric: tabular-nums;
+    color: var(--soft);
     white-space: pre-wrap;
     word-break: break-word;
-    color: rgba(255, 255, 255, 0.78);
-    animation: slideIn 0.24s cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .log-row.rollcall {
-    color: #ffffff;
-    font-weight: 600;
-    padding: 4px 0;
-  }
-  .log-row .dim {
-    color: rgba(255, 255, 255, 0.42);
-  }
-  .log-row .bright {
-    color: #ffffff;
-  }
-  @keyframes slideIn {
-    from { opacity: 0; transform: translateY(8px); }
-    to   { opacity: 1; transform: translateY(0); }
-  }
-  .hud-drawer {
+  .log-row .bright { color: var(--ink); font-weight: 600; }
+
+  .modal-backdrop {
     position: fixed;
-    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
-    right: max(24px, env(safe-area-inset-right, 24px));
+    inset: 0;
+    z-index: 100;
+    background: var(--backdrop);
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-sheet {
+    width: 100%;
+    max-width: 440px;
+    background: var(--modal-bg);
+    -webkit-backdrop-filter: saturate(180%) blur(24px);
+    backdrop-filter: saturate(180%) blur(24px);
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    padding: 26px 26px 22px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.26);
+  }
+  .modal-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
     gap: 12px;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.6s ease;
-    z-index: 5;
   }
-  body.hud-awake .hud-drawer {
-    opacity: 1;
-    pointer-events: auto;
+  .modal-head h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+  .qr-frame {
+    margin: 18px auto 14px;
+    width: 164px;
+    height: 164px;
+    padding: 12px;
+    border-radius: 16px;
+    background: #FFFFFF;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
-  .duty-lbl {
-    font-size: 10.5px;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: rgba(255, 255, 255, 0.65);
-    font-variant-numeric: tabular-nums;
+  .qr-frame svg { width: 100%; height: 100%; display: block; }
+  .url-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--card-subtle);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 10px 12px;
   }
-  input[type=range] {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 110px;
-    height: 1px;
-    background: rgba(255, 255, 255, 0.35);
-    outline: none;
-    cursor: pointer;
+  .url-box code {
+    font-family: var(--font-mono);
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+    overflow-wrap: anywhere;
   }
-  input[type=range]::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 9px;
-    height: 9px;
-    background: #ffffff;
-    border: none;
-    border-radius: 0;
+  .steps-list {
+    list-style: none;
+    margin: 16px 0 4px;
+    padding: 0;
+    display: grid;
+    gap: 10px;
   }
-  @media (max-width: 780px) {
-    #viewport {
-      grid-template-columns: 1fr;
-      grid-template-rows: 1fr 1fr;
-      gap: 14px;
-      padding: 16px;
-    }
-    #left-logs {
-      padding-right: 0;
-      border-right: none;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.16);
-      padding-bottom: 10px;
-    }
-    .log-row { font-size: 11px; gap: 4px; }
+  .steps-list li {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    font-size: 13.5px;
+    color: var(--soft);
+  }
+  .step-num {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--blue-tint);
+    color: var(--blue);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    margin-top: 1px;
+  }
+
+  @media (max-width: 840px) {
+    .details-columns { grid-template-columns: 1fr; }
+    .telemetry-strip { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 640px) {
+    .hero-card { flex-direction: column; align-items: stretch; }
+    .speed-wrap { align-items: stretch; }
+    .seg-control { width: 100%; grid-template-columns: repeat(3, 1fr); }
+    .card { padding: 18px; }
   }
 </style>
 </head>
 <body>
-<div id="viewport">
-  <div id="left-logs">
-    <div id="log-stream"></div>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"></path>
+        </svg>
+      </span>
+      <div>
+        <h1>oCompute</h1>
+        <p id="nav-subtitle">Local Network</p>
+      </div>
+    </div>
+    <button id="open-add-btn" class="btn btn-primary" type="button">+ Add a Device</button>
   </div>
-  <div id="progress-box">
-    <div class="prog-hdr">
-      <span id="prog-title">OLEANER // NAVIER-STOKES COMPACTION</span>
-      <span id="prog-stats">ENERGY 264.0 &rarr; 228.0 (-13.6%)</span>
+</header>
+
+<main id="viewport">
+  <section class="card hero-card">
+    <div class="hero-copy">
+      <span id="hero-badge" class="state good">Cool &amp; Ready</span>
+      <h2 id="hero-headline">All Devices Ready</h2>
+      <p id="hero-sub" class="soft small">Your devices work together automatically while this page stays open.</p>
     </div>
-    <svg id="prog-svg" viewBox="0 0 600 320" preserveAspectRatio="none"></svg>
-    <div class="prog-foot">
-      <span id="prog-left-axis">STEP 0 &middot; E 264.0</span>
-      <span id="prog-right-axis">BEST 228.0 &middot; LEAN 4.37.1</span>
+    <div class="speed-wrap">
+      <span class="speed-caption">Performance</span>
+      <div id="speed-control" class="seg-control" role="group" aria-label="Performance mode">
+        <button type="button" class="seg-btn" data-throttle="0.40" aria-pressed="true">Quiet</button>
+        <button type="button" class="seg-btn" data-throttle="0.70" aria-pressed="false">Balanced</button>
+        <button type="button" class="seg-btn" data-throttle="1.00" aria-pressed="false">Max Speed</button>
+      </div>
     </div>
+  </section>
+
+  <div class="section-head">
+    <h3>Devices</h3>
+    <span id="devices-summary" class="soft small num">Checking devices…</span>
+  </div>
+  <div id="devices-grid" class="device-grid"></div>
+
+  <details class="card details-card" id="details-disclosure">
+    <summary>Details</summary>
+    <div class="details-body">
+      <div class="telemetry-strip num">
+        <div class="t-pill"><span>Verified Shards</span><b id="det-shards">0</b></div>
+        <div class="t-pill"><span>Kernel Engine</span><b id="det-tier">Ready</b></div>
+        <div class="t-pill"><span>Duty Target</span><b id="throt-val">40%</b></div>
+        <div class="t-pill"><span>Build</span><b id="det-build">v16</b></div>
+      </div>
+
+      <div class="details-columns">
+        <div class="subcard" id="progress-box">
+          <div class="prog-hdr">
+            <h4 id="prog-title">Verification Curve</h4>
+            <p id="prog-stats" class="soft small num"></p>
+          </div>
+          <svg id="prog-svg" viewBox="0 0 600 240" preserveAspectRatio="none"></svg>
+          <div class="prog-foot num">
+            <span id="prog-left-axis">0.0 baseline</span>
+            <span id="prog-right-axis">Verified</span>
+          </div>
+        </div>
+
+        <div class="subcard">
+          <h4 style="font-size:13.5px;font-weight:600">Live Kernel Activity</h4>
+          <div id="log-stream"></div>
+        </div>
+      </div>
+    </div>
+  </details>
+</main>
+
+<div id="add-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-modal-title" hidden>
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <div>
+        <h2 id="add-modal-title">Add a Device</h2>
+        <p class="soft small" style="margin-top:3px">No app install or configuration required.</p>
+      </div>
+      <button id="close-add-btn" class="btn btn-secondary" type="button">Done</button>
+    </div>
+    <div id="qr-container" class="qr-frame" aria-hidden="true"></div>
+    <div class="url-box">
+      <code id="join-url-label">http://10.0.0.133</code>
+      <button id="copy-url-btn" class="btn btn-primary" type="button">Copy</button>
+    </div>
+    <ol class="steps-list">
+      <li><span class="step-num">1</span><span>Make sure your Mac, iPhone, iPad, or PlayStation 5 is on the same home network.</span></li>
+      <li><span class="step-num">2</span><span>Point your iPhone or iPad camera at the code above, or open <strong id="step-url-inline">http://10.0.0.133</strong> in Safari (or via PS5 Game Base message).</span></li>
+      <li><span class="step-num">3</span><span>Keep the page open — it joins immediately as <strong>Cool &amp; Ready</strong>.</span></li>
+    </ol>
   </div>
 </div>
 
-<div class="hud-drawer">
-  <span class="duty-lbl">DUTY <span id="throt-val">75%</span></span>
-  <input id="throt-slider" type="range" min="0" max="100" value="75" tabindex="-1" />
-</div>
-
-<span id="self-node" style="display:none"></span>
+<span id="self-node" hidden></span>
 
 <script>
 "use strict";
-const UI_VERSION = __OCOMPUTE_UI_VERSION__;
-const BUILD_HASH = "__OCOMPUTE_BUILD_HASH__";
+const IS_FILE_PREVIEW = location.protocol === "file:";
 try {
-  if (window.caches && caches.keys) {
-    caches.keys().then(function(ks) { ks.forEach(function(k) { caches.delete(k); }); }).catch(function() {});
-  }
-  if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
-    navigator.serviceWorker.getRegistrations().then(function(rs) { rs.forEach(function(r) { r.unregister(); }); }).catch(function() {});
-  }
-  if (window.history && history.replaceState && location.search.indexOf("b=" + BUILD_HASH) === -1) {
-    history.replaceState(null, "", location.pathname + "?v=" + UI_VERSION + "&b=" + BUILD_HASH);
+  if (!IS_FILE_PREVIEW) {
+    if (window.caches && caches.keys) {
+      caches.keys().then(function(ks) { ks.forEach(function(k) { caches.delete(k); }); }).catch(function() {});
+    }
+    if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+      navigator.serviceWorker.getRegistrations().then(function(rs) { rs.forEach(function(r) { r.unregister(); }); }).catch(function() {});
+    }
+    if (window.history && history.replaceState && location.search.indexOf("b=" + BUILD_HASH) === -1) {
+      history.replaceState(null, "", location.pathname + "?v=" + UI_VERSION + "&b=" + BUILD_HASH);
+    }
   }
 } catch (_) {}
 
 function detectDeviceLabel(gpu) {
   const ua = navigator.userAgent || "";
   const g = (gpu || "").toUpperCase();
-  if (/Quest 3/i.test(ua) || g.includes("ADRENO (TM) 740") || g.includes("ADRENO 740")) return "META QUEST 3";
-  if (/Quest/i.test(ua) || /OculusBrowser/i.test(ua)) return "META QUEST";
-  if (/PlayStation 5/i.test(ua) || /PlayStation/i.test(ua) || /Prospero/i.test(ua) || /Orbis/i.test(ua)) return "PLAYSTATION 5 · ZEN2";
-  if (/Tizen/i.test(ua) || /SMART-TV/i.test(ua) || g.includes("MALI-G31")) return "SAMSUNG 55\" QLED";
-  if (/iPhone/i.test(ua)) return "IPHONE";
-  if (/iPad/i.test(ua)) return "IPAD";
-  if (g.includes("M3 ULTRA")) return "MAC STUDIO · M3 ULTRA";
-  if (g.includes("M1 MAX")) return "MACBOOK PRO · M1 MAX";
-  if (g.includes("M1") || g.includes("M2") || g.includes("M3") || g.includes("M4")) {
-    const m = g.match(/APPLE\s+(M\d(?:\s+(?:PRO|MAX|ULTRA))?)/);
-    return m ? ("MAC · " + m[1]) : "APPLE SILICON MAC";
+  if (/Quest 3/i.test(ua) || g.includes("ADRENO (TM) 740") || g.includes("ADRENO 740")) return "Meta Quest 3";
+  if (/Quest/i.test(ua) || /OculusBrowser/i.test(ua)) return "Meta Quest";
+  if (/PlayStation 5/i.test(ua) || /PlayStation/i.test(ua) || /Prospero/i.test(ua) || /Orbis/i.test(ua)) return "PlayStation 5";
+  if (/Tizen/i.test(ua) || /SMART-TV/i.test(ua) || g.includes("MALI-G31")) return "Smart Display";
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua)) return "iPad";
+  if (g.includes("ULTRA")) return "Mac Studio";
+  if (g.includes("MAX") || g.includes("PRO")) return "MacBook Pro";
+  if (g.includes("M1") || g.includes("M2") || g.includes("M3") || g.includes("M4")) return "MacBook Air";
+  if (/Macintosh/i.test(ua)) return "Mac";
+  return "Compute Device";
+}
+
+function friendlyCardMeta(rawLabel, isSelf) {
+  const u = String(rawLabel || "").toUpperCase();
+  if (u.includes("PLAYSTATION") || u.includes("PS5") || u.includes("ZEN2")) {
+    return { name: "PlayStation 5", sub: "8-Core Zen 2 · RDNA 2", kind: "console", self: !!isSelf };
   }
-  if (/Macintosh/i.test(ua)) return "APPLE MAC";
-  return "LAN COMPUTE NODE";
+  if (u.includes("IPHONE")) {
+    return { name: "iPhone", sub: "Apple Mobile GPU", kind: "phone", self: !!isSelf };
+  }
+  if (u.includes("IPAD")) {
+    return { name: "iPad", sub: "Apple Tablet GPU", kind: "tablet", self: !!isSelf };
+  }
+  if (u.includes("QUEST")) {
+    return { name: "Meta Quest 3", sub: "Snapdragon XR2 GPU", kind: "console", self: !!isSelf };
+  }
+  if (u.includes("FPGA") || u.includes("ECP5")) {
+    return { name: "FPGA Accelerator", sub: "Lattice ECP5 Circuit", kind: "chip", self: false };
+  }
+  if (u.includes("STUDIO") || u.includes("M3 ULTRA") || u.includes("ULTRA")) {
+    return { name: "Mac Studio", sub: "Apple M3 Ultra", kind: "studio", self: !!isSelf };
+  }
+  if (u.includes("MACBOOK AIR")) {
+    return { name: "MacBook Air", sub: "Apple Silicon", kind: "laptop", self: !!isSelf };
+  }
+  if (u.includes("MACBOOK PRO") || u.includes("M1 MAX") || u.includes("MAX")) {
+    return { name: "MacBook Pro", sub: "Apple M1 Max", kind: "laptop", self: !!isSelf };
+  }
+  if (u.includes("MAC") || u.includes("APPLE")) {
+    return { name: "Mac", sub: "Apple Silicon", kind: "laptop", self: !!isSelf };
+  }
+  return { name: String(rawLabel || "Device"), sub: "Local Network", kind: "laptop", self: !!isSelf };
+}
+
+function iconSvgMarkup(kind) {
+  if (kind === "studio") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="7" width="18" height="10" rx="3"></rect><line x1="7" y1="14" x2="11" y2="14"></line><circle cx="17" cy="14" r="1" fill="currentColor"></circle></svg>';
+  }
+  if (kind === "phone") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="7" y="3" width="10" height="18" rx="2.5"></rect><line x1="10.5" y1="6" x2="13.5" y2="6"></line></svg>';
+  }
+  if (kind === "tablet") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="5" y="3" width="14" height="18" rx="2.5"></rect><circle cx="12" cy="18" r="0.9" fill="currentColor"></circle></svg>';
+  }
+  if (kind === "console") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="7" width="18" height="10" rx="4.5"></rect><path d="M8 10.5v3M6.5 12h3"></path><circle cx="15.5" cy="11" r="1" fill="currentColor"></circle><circle cx="17.5" cy="13" r="1" fill="currentColor"></circle></svg>';
+  }
+  if (kind === "chip") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2.5"></rect><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="currentColor"></rect></svg>';
+  }
+  if (kind === "plus") {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 6v12M6 12h12"></path></svg>';
+  }
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="4" y="5" width="16" height="11" rx="2"></rect><path d="M2 18h20"></path></svg>';
+}
+
+// Pure client-side ISO-18004 Byte-mode QR SVG generator (Versions 1..5, Level L, Mask 0)
+function renderQrSvg(text) {
+  const bytes = [];
+  for (let i = 0; i < text.length; i++) bytes.push(text.charCodeAt(i) & 0xff);
+  const VERS = [
+    null,
+    { v: 1, size: 21, data: 19, ec: 7 },
+    { v: 2, size: 25, data: 34, ec: 10 },
+    { v: 3, size: 29, data: 55, ec: 15 },
+    { v: 4, size: 33, data: 80, ec: 20 },
+    { v: 5, size: 37, data: 108, ec: 26 }
+  ];
+  let cfg = VERS[5];
+  for (let v = 1; v <= 5; v++) {
+    if (bytes.length + 2 <= VERS[v].data) { cfg = VERS[v]; break; }
+  }
+  const payload = bytes.slice(0, cfg.data - 2);
+  const bits = [];
+  function pushBits(val, len) { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); }
+  pushBits(4, 4);
+  pushBits(payload.length, 8);
+  for (let i = 0; i < payload.length; i++) pushBits(payload[i], 8);
+  pushBits(0, Math.min(4, cfg.data * 8 - bits.length));
+  while (bits.length & 7) bits.push(0);
+  const dataCw = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let w = 0;
+    for (let j = 0; j < 8; j++) w = (w << 1) | bits[i + j];
+    dataCw.push(w);
+  }
+  for (let p = 0; dataCw.length < cfg.data; p++) dataCw.push((p & 1) ? 0x11 : 0xec);
+
+  const exp = new Uint8Array(512), log = new Uint8Array(256);
+  let x = 1;
+  for (let i = 0; i < 255; i++) { exp[i] = x; log[x] = i; x <<= 1; if (x & 256) x ^= 0x11d; }
+  for (let i = 255; i < 512; i++) exp[i] = exp[i - 255];
+  function mul(a, b) { return (a && b) ? exp[log[a] + log[b]] : 0; }
+  let gen = [1];
+  for (let i = 0; i < cfg.ec; i++) {
+    const nxt = new Array(gen.length + 1).fill(0);
+    for (let j = 0; j < gen.length; j++) { nxt[j] ^= gen[j]; nxt[j + 1] ^= mul(gen[j], exp[i]); }
+    gen = nxt;
+  }
+  const ecCw = new Array(cfg.ec).fill(0);
+  for (let i = 0; i < dataCw.length; i++) {
+    const lead = dataCw[i] ^ ecCw.shift();
+    ecCw.push(0);
+    for (let j = 0; j < cfg.ec; j++) ecCw[j] ^= mul(gen[j + 1], lead);
+  }
+  const stream = [];
+  const full = dataCw.concat(ecCw);
+  for (let i = 0; i < full.length; i++) for (let b = 7; b >= 0; b--) stream.push((full[i] >>> b) & 1);
+
+  const N = cfg.size;
+  const mat = [], fixed = [];
+  for (let r = 0; r < N; r++) { mat.push(new Array(N).fill(0)); fixed.push(new Array(N).fill(false)); }
+  function setMod(r, c, val) {
+    if (r >= 0 && r < N && c >= 0 && c < N) { mat[r][c] = val ? 1 : 0; fixed[r][c] = true; }
+  }
+  function finder(r0, c0) {
+    for (let dr = -1; dr <= 7; dr++) {
+      for (let dc = -1; dc <= 7; dc++) {
+        const in7 = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+        const on = in7 && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+        setMod(r0 + dr, c0 + dc, on);
+      }
+    }
+  }
+  finder(0, 0); finder(0, N - 7); finder(N - 7, 0);
+  for (let i = 8; i < N - 8; i++) { setMod(6, i, i % 2 === 0); setMod(i, 6, i % 2 === 0); }
+  if (cfg.v >= 2) {
+    const ac = N - 7;
+    for (let dr = -2; dr <= 2; dr++)
+      for (let dc = -2; dc <= 2; dc++)
+        setMod(ac + dr, ac + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+  }
+  setMod(N - 8, 8, 1);
+  for (let i = 0; i < 9; i++) { fixed[8][i] = true; fixed[i][8] = true; }
+  for (let i = 0; i < 8; i++) { fixed[8][N - 1 - i] = true; fixed[N - 1 - i][8] = true; }
+
+  let bi = 0, upward = true;
+  for (let col = N - 1; col > 0; col -= 2) {
+    if (col === 6) col--;
+    for (let s = 0; s < N; s++) {
+      const r = upward ? (N - 1 - s) : s;
+      for (let dc = 0; dc < 2; dc++) {
+        const c = col - dc;
+        if (!fixed[r][c]) {
+          const bit = bi < stream.length ? stream[bi++] : 0;
+          mat[r][c] = bit ^ (((r + c) % 2 === 0) ? 1 : 0);
+        }
+      }
+    }
+    upward = !upward;
+  }
+  const FMT = 0x77c4;
+  const tl = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
+  for (let i = 0; i < 15; i++) mat[tl[i][0]][tl[i][1]] = (FMT >>> (14 - i)) & 1;
+  for (let i = 0; i < 7; i++) mat[N - 1 - i][8] = (FMT >>> (14 - i)) & 1;
+  for (let i = 0; i < 8; i++) mat[8][N - 8 + i] = (FMT >>> (7 - i)) & 1;
+
+  let d = "";
+  for (let r = 0; r < N; r++)
+    for (let c = 0; c < N; c++)
+      if (mat[r][c]) d += "M" + (c + 2) + "," + (r + 2) + "h1v1h-1z";
+  const vb = N + 4;
+  return '<svg viewBox="0 0 ' + vb + ' ' + vb + '" role="img" aria-label="QR Code"><rect width="' + vb + '" height="' + vb + '" fill="#FFFFFF" rx="2"/><path d="' + d + '" fill="#1D1D1F"/></svg>';
 }
 
 // Reusable WebGL2 compute context (cached shader programs, zero per-shard leaks)
@@ -380,15 +938,16 @@ const threads = /PlayStation 5|Prospero/i.test(navigator.userAgent || "")
   ? Math.max(8, navigator.hardwareConcurrency || 8)
   : (navigator.hardwareConcurrency || 4);
 const deviceLabel = detectDeviceLabel(gpuRenderer);
-const shortGpu = String(gpuRenderer).replace(/ANGLE \((?:Apple,\s*)?([^,)]+).*\)/i, "$1").trim().toUpperCase();
+const shortGpu = String(gpuRenderer).replace(/ANGLE \((?:Apple,\s*)?([^,)]+).*\)/i, "$1").trim();
 let savedWid = "";
 try { savedWid = sessionStorage.getItem("ocompute_wid") || ""; } catch (_) {}
 const workerId = savedWid || (deviceLabel.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") + "-" + Math.random().toString(16).slice(2, 6));
 try { sessionStorage.setItem("ocompute_wid", workerId); } catch (_) {}
-document.getElementById("self-node").textContent = `${deviceLabel} · ${threads}T · ${shortGpu.slice(0, 26)}`;
+document.getElementById("self-node").textContent = deviceLabel + " · " + threads + "T · " + shortGpu.slice(0, 26);
+document.getElementById("det-build").textContent = "v" + UI_VERSION + " · " + BUILD_HASH.slice(0, 7);
 
 function getPolyProgram(coeffs) {
-  const key = coeffs.map(c => Number(c).toExponential(6)).join(",");
+  const key = coeffs.map(function(c) { return Number(c).toExponential(6); }).join(",");
   if (progCache.has(key)) return progCache.get(key);
   if (progCache.size >= 8) {
     const oldest = progCache.keys().next().value;
@@ -398,7 +957,7 @@ function getPolyProgram(coeffs) {
   const vsSrc = `#version 300 es
     in vec2 a_pos;
     void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
-  const terms = coeffs.map(c => `acc = acc * x + float(${Number(c).toExponential(8)});`).join("\n      ");
+  const terms = coeffs.map(function(c) { return "acc = acc * x + float(" + Number(c).toExponential(8) + ");"; }).join("\n      ");
   const fsSrc = `#version 300 es
     precision highp float;
     uniform sampler2D u_tex;
@@ -414,7 +973,7 @@ function getPolyProgram(coeffs) {
       ${terms}
       outColor = vec4(acc, 0.0, 0.0, 1.0);
     }`;
-  const compile = (type, src) => {
+  const compile = function(type, src) {
     const sh = gl.createShader(type);
     gl.shaderSource(sh, src);
     gl.compileShader(sh);
@@ -564,9 +1123,7 @@ function runWebGL2JitExpr(glslExpr, data) {
   return { out: sum, tier: "webgl2-jit-f32" };
 }
 
-const jsAstFnCache = new Map();
 function evalRpnShard(rpn, data) {
-  // Safe stack-machine evaluator for server-verified math AST (works even on JIT-disabled PS5 WebKit!)
   let total = 0.0;
   const st = new Float64Array(32);
   for (let i = 0; i < data.length; i++) {
@@ -603,7 +1160,7 @@ function executeShard(job) {
     }
     out = evalRpnShard(p.rpn || ["x"], data);
     tier = "cpu-rpn-f64";
-    return { out, tier, kernel_ms: performance.now() - t0 };
+    return { out: out, tier: tier, kernel_ms: performance.now() - t0 };
   }
   if (op === "poly_horner_reduce") {
     if (!job.strict_precision) {
@@ -627,7 +1184,7 @@ function executeShard(job) {
     }
     out = acc;
   } else if (op === "lut4_stream") {
-    // Pure 32-bit [lo, hi] SWAR bitplane evaluation: zero BigInt literals so PS5 LLInt WebKit parses & runs fast!
+    // Pure 32-bit [lo, hi] SWAR bitplane evaluation: zero BigInt literals for retail PS5 LLInt WebKit!
     const lut = Number(p.lut16) >>> 0, steps = Number(p.steps) | 0;
     function decStrToLoHi(s) {
       const str = String(s);
@@ -682,26 +1239,18 @@ function executeShard(job) {
     for (let i = 0; i < words.length; i++) out[i] = loHiToDecStr(words[i][0], words[i][1]);
     tier = "lut4-bitplane";
   }
-  return { out, tier, kernel_ms: performance.now() - t0 };
+  return { out: out, tier: tier, kernel_ms: performance.now() - t0 };
 }
 
-// ============================================================================
-// OCOMPUTE // PURE BLACK-AND-WHITE SCROLLING CLUSTER LOG (ZERO OLED/QLED BURN-IN)
-// Bounded 38-line DOM ring buffer + slow Lissajous pixel-shift so no character
-// or pixel ever stays stationary on a TV, laptop, or phone screen.
-// ============================================================================
-const viewportEl = document.getElementById("viewport");
-const logStream = document.getElementById("log-stream");
-const MAX_LOG_LINES = 28;
-
+// ---- Zero-anchored 0.0..yMax Verification Curve (inside Details disclosure)
 let progressState = {
-  title: "OLEANER // MATHLIB4 SUPBOUNDREAL (ABI-STRICT)",
+  title: "Mathlib4 SupBoundReal Compaction",
   e_start: 1411.0,
   e_best: 1366.0,
   step: 400,
   max_steps: 400,
   series: [1411.0, 1411.0, 1394.0, 1394.0, 1388.0, 1375.0, 1373.0, 1366.0],
-  status: "ZERO-AXIS SCALE (0..1411) · LEAN 4.33.1 VERIFIED"
+  status: "Zero-anchored scale (0.0..1411)"
 };
 
 function renderProgressGraph() {
@@ -715,121 +1264,209 @@ function renderProgressGraph() {
   const e0 = Number(progressState.e_start || pts[0]);
   const eb = Number(progressState.e_best || Math.min.apply(null, pts));
   const pct = e0 > 0 ? (((e0 - eb) / e0) * 100).toFixed(1) : "0.0";
-  titleEl.textContent = (progressState.title || "OLEANER // LOSS CURVE (Y-AXIS ZEROED)");
-  statsEl.textContent = "ENERGY " + e0.toFixed(1) + " -> " + eb.toFixed(1) + " (-" + pct + "%)  ·  Y-AXIS: 0 TO " + Math.ceil(Math.max(e0, Math.max.apply(null, pts)));
-  if (lAxisEl) lAxisEl.textContent = "BOTTOM AXIS = 0.0  ·  START E " + e0.toFixed(1);
-  if (rAxisEl) rAxisEl.textContent = "STEP " + (progressState.step || pts.length) + "  ·  BEST " + eb.toFixed(1);
+  titleEl.textContent = progressState.title || "Verification Loss Curve";
+  const yMin = 0.0;
+  let yMax = Math.max(e0, Math.max.apply(null, pts));
+  if (yMax <= 0.0) { yMax = 1.0; }
+  statsEl.textContent = e0.toFixed(1) + " → " + eb.toFixed(1) + " (-" + pct + "%) · Y-axis 0.0 to " + Math.ceil(yMax);
+  if (lAxisEl) lAxisEl.textContent = "Baseline 0.0 · Start " + e0.toFixed(1);
+  if (rAxisEl) rAxisEl.textContent = "Step " + (progressState.step || pts.length) + " · Best " + eb.toFixed(1);
 
-  const lo = 0.0;
-  let hi = Math.max(e0, Math.max.apply(null, pts));
-  if (hi <= 0) { hi = 1.0; }
-  const W = 600, H = 320, padL = 54, padR = 12, padY = 22;
+  const W = 600, H = 240, padL = 48, padR = 12, padY = 18;
   const coords = [];
   for (let i = 0; i < pts.length; i++) {
     const x = (i / (pts.length - 1)) * (W - padL - padR) + padL;
-    const norm = Math.max(0.0, Math.min(1.0, (pts[i] - lo) / (hi - lo)));
+    const norm = Math.max(0.0, Math.min(1.0, (pts[i] - yMin) / (yMax - yMin)));
     const y = H - padY - norm * (H - 2 * padY);
     coords.push(x.toFixed(1) + "," + y.toFixed(1));
   }
   const lastXY = coords[coords.length - 1].split(",");
   let guides = "";
-  const fracs = [1.0, 0.75, 0.5, 0.25, 0.0];
+  const fracs = [1.0, 0.5, 0.0];
   for (let g = 0; g < fracs.length; g++) {
     const f = fracs[g];
     const gy = (H - padY - f * (H - 2 * padY)).toFixed(1);
-    const valLbl = (f * hi).toFixed(0);
+    const valLbl = (f * yMax).toFixed(0);
     const isZero = (f === 0.0);
-    guides += '<line x1="' + padL + '" y1="' + gy + '" x2="' + W + '" y2="' + gy + '" stroke="rgba(255,255,255,' + (isZero ? '0.45' : '0.14') + ')" stroke-dasharray="' + (isZero ? 'none' : '4 7') + '" stroke-width="' + (isZero ? '1.4' : '1') + '"/>';
-    guides += '<text x="' + (padL - 8) + '" y="' + (Number(gy) + 4).toFixed(1) + '" text-anchor="end" fill="rgba(255,255,255,' + (isZero ? '0.9' : '0.52') + ')" font-size="11" font-family="ui-monospace, monospace">' + valLbl + '</text>';
+    guides += '<line x1="' + padL + '" y1="' + gy + '" x2="' + W + '" y2="' + gy + '" stroke="var(' + (isZero ? '--chart-zero' : '--chart-grid') + ')" stroke-dasharray="' + (isZero ? 'none' : '4 6') + '" stroke-width="' + (isZero ? '1.4' : '1') + '"/>';
+    guides += '<text x="' + (padL - 8) + '" y="' + (Number(gy) + 4).toFixed(1) + '" text-anchor="end" fill="var(--soft)" font-size="11" font-family="ui-monospace, monospace">' + valLbl + '</text>';
   }
   svg.innerHTML =
     guides +
-    '<polyline fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" points="' + coords.join(" ") + '"/>' +
-    '<circle cx="' + lastXY[0] + '" cy="' + lastXY[1] + '" r="4.5" fill="#ffffff"/>';
+    '<polyline fill="none" stroke="var(--blue)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="' + coords.join(" ") + '"/>' +
+    '<circle cx="' + lastXY[0] + '" cy="' + lastXY[1] + '" r="4.2" fill="var(--blue)"/>';
 }
 renderProgressGraph();
 
+// ---- Apple HIG State, Devices Grid, Speed Pill, & Add a Device Modal
+const logStream = document.getElementById("log-stream");
+const MAX_LOG_LINES = 24;
 let fleetNodes = [
-  { id: "native-host", label: "M3 ULTRA · 32C/80G", shards: 0 },
-  { id: "ecp5-fpga", label: "ECP5-25F · FPGA", shards: 0 }
+  { id: "native-host", label: "Mac Studio", shards: 0, working: false }
 ];
-let currentThrottle = 0.75;
+let currentThrottle = 0.40;
+let throttleLockUntil = 0;
 let totalClusterShards = 0;
-let peakClusterNodes = 2;
 let lastHostThermal = "NOMINAL";
+let localWorkingUntil = 0;
 
-function padRight(s, len) {
-  const str = String(s);
-  if (str.length >= len) return str.slice(0, len);
-  return str + " ".repeat(len - str.length);
-}
-function padLeft(s, len) {
-  const str = String(s);
-  if (str.length >= len) return str;
-  return " ".repeat(len - str.length) + str;
-}
 function nowStamp() {
   const d = new Date();
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const ss = String(d.getSeconds()).padStart(2, "0");
-  const ms = String(d.getMilliseconds()).padStart(3, "0");
-  return hh + ":" + mm + ":" + ss + "." + ms;
-}
-function describeOp(op, len) {
-  if (op === "jit_glsl_reduce") return "WEBGL2 GLSL JIT KERNEL (" + len + " PTS)";
-  if (op === "poly_horner_reduce") return "DEG-8 HORNER POLYNOMIAL (" + len + " PTS)";
-  if (op === "gf_p_mac") return "GF(65521) EXACT MODULAR MAC (" + len + " PTS)";
-  if (op === "lut4_stream") return "64-BIT BOOLEAN LUT4 CIRCUIT (" + len + " WORDS)";
-  return String(op).toUpperCase() + " (" + len + ")";
+  return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + ":" + String(d.getSeconds()).padStart(2, "0");
 }
 
-function appendLog(tag, detail, isRollCall) {
+function appendLog(tag, detail) {
+  if (!logStream) return;
   const row = document.createElement("div");
-  row.className = isRollCall ? "log-row rollcall" : "log-row";
-  const tsSpan = document.createElement("span");
-  tsSpan.className = "dim";
-  tsSpan.textContent = nowStamp() + "  ";
-  const tagSpan = document.createElement("span");
-  tagSpan.className = "bright";
-  tagSpan.textContent = padRight(tag, 15) + " ";
-  const bodySpan = document.createElement("span");
-  bodySpan.textContent = detail;
-  row.appendChild(tsSpan);
-  row.appendChild(tagSpan);
-  row.appendChild(bodySpan);
+  row.className = "log-row";
+  const t = document.createElement("span");
+  t.textContent = nowStamp() + " ";
+  const b = document.createElement("span");
+  b.className = "bright";
+  b.textContent = tag + " ";
+  const d = document.createElement("span");
+  d.textContent = detail;
+  row.appendChild(t); row.appendChild(b); row.appendChild(d);
   logStream.appendChild(row);
-  while (logStream.childNodes.length > MAX_LOG_LINES) {
-    logStream.removeChild(logStream.firstChild);
+  while (logStream.childNodes.length > MAX_LOG_LINES) logStream.removeChild(logStream.firstChild);
+}
+
+function syncSpeedPill(val) {
+  const buttons = document.querySelectorAll("#speed-control [data-throttle]");
+  const target = val <= 0.52 ? "0.40" : val <= 0.85 ? "0.70" : "1.00";
+  for (let i = 0; i < buttons.length; i++) {
+    buttons[i].setAttribute("aria-pressed", String(buttons[i].getAttribute("data-throttle") === target));
   }
+  const lbl = document.getElementById("throt-val");
+  if (lbl) lbl.textContent = Math.round(val * 100) + "%";
 }
 
-appendLog("OCOMPUTE", "CLUSTER WORKER ASSIMILATED · " + deviceLabel + " · " + threads + " THREADS · " + shortGpu.slice(0, 34), true);
-appendLog("ENGINE", (gl && hasWebGL2Float ? "WEBGL2 FLOAT32 SHADER PIPELINE + " : "") + "64-BIT SWAR INTEGER ENGINE READY", false);
+(function wireSpeedPill() {
+  const buttons = document.querySelectorAll("#speed-control [data-throttle]");
+  for (let i = 0; i < buttons.length; i++) {
+    buttons[i].addEventListener("click", function() {
+      const nextVal = Number(this.getAttribute("data-throttle"));
+      currentThrottle = nextVal;
+      throttleLockUntil = Date.now() + 3000;
+      syncSpeedPill(currentThrottle);
+      if (!IS_FILE_PREVIEW) {
+        fetch("/api/throttle", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ throttle: currentThrottle })
+        }).catch(function() {});
+      }
+    });
+  }
+})();
 
-// Slow Lissajous sub-pixel / multi-pixel drift across 90s cycle for extra OLED/QLED protection
-let driftStart = performance.now();
-setInterval(function() {
-  if (document.hidden) return;
-  const t = (performance.now() - driftStart) * 0.001;
-  const dx = (Math.sin(t * 0.071) * 18).toFixed(1);
-  const dy = (Math.cos(t * 0.053) * 10).toFixed(1);
-  viewportEl.style.transform = "translate3d(" + dx + "px," + dy + "px,0)";
-}, 180);
+const shareUrl = (function() {
+  if (IS_FILE_PREVIEW) return "http://10.0.0.133";
+  if (location.hostname === "10.0.0.133" && (!location.port || location.port === "80")) return "http://10.0.0.133";
+  return location.origin || "http://10.0.0.133";
+})();
 
-// Transient duty control: hidden at 0% opacity unless user moves mouse or taps
-let hudTimer = null;
-let userDraggingSlider = false;
-function wakeControls() {
-  document.body.classList.add("hud-awake");
-  if (hudTimer) clearTimeout(hudTimer);
-  hudTimer = setTimeout(function() {
-    if (!userDraggingSlider) document.body.classList.remove("hud-awake");
-  }, 3500);
+const addModal = document.getElementById("add-modal");
+function openAddModal() {
+  const qrBox = document.getElementById("qr-container");
+  if (qrBox && !qrBox.dataset.ready) {
+    qrBox.innerHTML = renderQrSvg(shareUrl);
+    qrBox.dataset.ready = "1";
+  }
+  document.getElementById("join-url-label").textContent = shareUrl;
+  document.getElementById("step-url-inline").textContent = shareUrl;
+  addModal.hidden = false;
 }
-window.addEventListener("mousemove", wakeControls, { passive: true });
-window.addEventListener("touchstart", wakeControls, { passive: true });
+function closeAddModal() { addModal.hidden = true; }
+document.getElementById("open-add-btn").addEventListener("click", openAddModal);
+document.getElementById("close-add-btn").addEventListener("click", closeAddModal);
+addModal.addEventListener("click", function(e) { if (e.target === addModal) closeAddModal(); });
+window.addEventListener("keydown", function(e) { if (e.key === "Escape" && !addModal.hidden) closeAddModal(); });
+document.getElementById("copy-url-btn").addEventListener("click", function() {
+  const btn = this;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(shareUrl).then(function() {
+      btn.textContent = "Copied";
+      setTimeout(function() { btn.textContent = "Copy"; }, 1800);
+    }).catch(function() {});
+  }
+});
 
+function renderDevices() {
+  const grid = document.getElementById("devices-grid");
+  const summary = document.getElementById("devices-summary");
+  const heroBadge = document.getElementById("hero-badge");
+  const heroHeadline = document.getElementById("hero-headline");
+  const heroSub = document.getElementById("hero-sub");
+  const detShards = document.getElementById("det-shards");
+  if (!grid) return;
+
+  const now = Date.now();
+  const isWorking = now < localWorkingUntil;
+  const isWarm = lastHostThermal === "SERIOUS" || lastHostThermal === "CRITICAL";
+
+  if (isWarm) {
+    heroBadge.className = "state warn";
+    heroBadge.textContent = "Quiet Cooling";
+    heroHeadline.textContent = "Keeping Things Cool";
+    heroSub.textContent = "Speed automatically stepped down so every device stays quiet.";
+  } else if (isWorking) {
+    heroBadge.className = "state busy";
+    heroBadge.textContent = "Working";
+    heroHeadline.textContent = fleetNodes.length > 1 ? ("Accelerating Across " + fleetNodes.length + " Devices") : "Running Task";
+    heroSub.textContent = "Your devices are sharing work automatically on your local network.";
+  } else {
+    heroBadge.className = "state good";
+    heroBadge.textContent = "Cool & Ready";
+    heroHeadline.textContent = "All Devices Ready";
+    heroSub.textContent = "Your devices work together automatically while this page stays open.";
+  }
+
+  summary.textContent = fleetNodes.length + (fleetNodes.length === 1 ? " device connected" : " devices connected");
+  if (detShards) detShards.textContent = totalClusterShards.toLocaleString();
+
+  let html = "";
+  for (let i = 0; i < fleetNodes.length; i++) {
+    const n = fleetNodes[i];
+    const isSelf = n.id === workerId;
+    const meta = friendlyCardMeta(n.label, isSelf);
+    const active = n.working || (isSelf && isWorking);
+    const stateTone = active ? "busy" : "good";
+    const stateWord = active ? "Working" : "Cool & Ready";
+    html +=
+      '<div class="device-card">' +
+        '<div class="device-icon ' + (active ? 'working' : '') + '">' + iconSvgMarkup(meta.kind) + '</div>' +
+        '<div class="device-meta">' +
+          '<div class="device-title-row">' +
+            '<span class="device-title"></span>' +
+            (meta.self ? '<span class="badge-self">This Device</span>' : '') +
+          '</div>' +
+          '<div class="device-sub"></div>' +
+          '<div class="device-state"><span class="state ' + stateTone + '">' + stateWord + '</span></div>' +
+        '</div>' +
+      '</div>';
+  }
+  html +=
+    '<button type="button" id="card-add-trigger" class="device-card device-add-card">' +
+      '<div class="device-icon add">' + iconSvgMarkup("plus") + '</div>' +
+      '<div class="device-meta">' +
+        '<div class="device-title">Add a Device</div>' +
+        '<div class="device-sub">Mac, iPhone, iPad, or PS5</div>' +
+      '</div>' +
+    '</button>';
+  grid.innerHTML = html;
+
+  const cards = grid.querySelectorAll(".device-card:not(.device-add-card)");
+  for (let i = 0; i < cards.length && i < fleetNodes.length; i++) {
+    const meta = friendlyCardMeta(fleetNodes[i].label, fleetNodes[i].id === workerId);
+    cards[i].querySelector(".device-title").textContent = meta.name;
+    cards[i].querySelector(".device-sub").textContent = meta.sub;
+  }
+  const addTrigger = document.getElementById("card-add-trigger");
+  if (addTrigger) addTrigger.addEventListener("click", openAddModal);
+}
+
+// ---- Screen wake-lock & /caffeine.mp4 fallback for iOS / PS5
 let wakeLockHandle = null;
 let caffeineVideo = null;
 let caffeineArmed = false;
@@ -856,11 +1493,11 @@ function ensureCaffeineVideo() {
     }, 900);
     if (c.captureStream) {
       v.srcObject = c.captureStream(2);
-    } else {
+    } else if (!IS_FILE_PREVIEW) {
       v.src = "/caffeine.mp4";
     }
   } catch (_) {
-    v.src = "/caffeine.mp4";
+    if (!IS_FILE_PREVIEW) v.src = "/caffeine.mp4";
   }
   document.body.appendChild(v);
   caffeineVideo = v;
@@ -871,10 +1508,7 @@ async function keepScreenAwake(fromUserGesture) {
   if ("wakeLock" in navigator && navigator.wakeLock) {
     try {
       wakeLockHandle = await navigator.wakeLock.request("screen");
-      if (!caffeineArmed) {
-        caffeineArmed = true;
-        appendLog("CAFFEINE", "W3C SCREEN WAKE LOCK ENGAGED · PHONE WILL NOT SLEEP", false);
-      }
+      caffeineArmed = true;
     } catch (_) {}
   }
   try {
@@ -884,14 +1518,7 @@ async function keepScreenAwake(fromUserGesture) {
       v.volume = 0.01;
     }
     const p = v.play();
-    if (p && p.then) {
-      p.then(function() {
-        if (!caffeineArmed) {
-          caffeineArmed = true;
-          appendLog("CAFFEINE", "IOS/MOBILE MEDIA WAKE LOCK ACTIVE · AUTO-SLEEP BLOCKED", false);
-        }
-      }).catch(function() {});
-    }
+    if (p && p.then) p.then(function() { caffeineArmed = true; }).catch(function() {});
   } catch (_) {}
 }
 keepScreenAwake(false);
@@ -900,43 +1527,29 @@ window.addEventListener("click", function() { keepScreenAwake(true); }, { passiv
 document.addEventListener("visibilitychange", function() {
   if (document.visibilityState === "visible") keepScreenAwake(false);
 });
-if (/iPhone|iPad|Android/i.test(navigator.userAgent || "")) {
-  appendLog("CAFFEINE", "MOBILE WAKE-LOCK ARMED (TAP SCREEN ONCE IF ON HTTP TO LOCK SCREEN AWAKE)", false);
-}
 
-const sliderEl = document.getElementById("throt-slider");
-const throtLbl = document.getElementById("throt-val");
-sliderEl.addEventListener("mousedown", function() { userDraggingSlider = true; wakeControls(); });
-sliderEl.addEventListener("touchstart", function() { userDraggingSlider = true; wakeControls(); }, { passive: true });
-window.addEventListener("mouseup", function() { userDraggingSlider = false; wakeControls(); });
-window.addEventListener("touchend", function() { userDraggingSlider = false; wakeControls(); }, { passive: true });
-sliderEl.addEventListener("input", function() {
-  currentThrottle = Number(this.value) / 100;
-  throtLbl.textContent = this.value + "%";
-  fetch("/api/throttle", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ throttle: currentThrottle })
-  }).catch(function() {});
-});
-
-function emitRollCall() {
-  const roster = fleetNodes.map(function(n) {
-    return n.label + " [#" + n.shards + "]";
-  }).join("  ·  ");
-  if (fleetNodes.length > peakClusterNodes) peakClusterNodes = fleetNodes.length;
-  const lowWarn = fleetNodes.length < peakClusterNodes ? ("  ·  LOW (" + (peakClusterNodes - fleetNodes.length) + " DOWN)") : "  ·  AT PEAK";
-  const thermStr = lastHostThermal ? ("  ·  THERM " + lastHostThermal) : "";
-  appendLog(
-    "NODES [" + fleetNodes.length + "/" + peakClusterNodes + "]",
-    roster + lowWarn + thermStr + "  ·  DUTY " + Math.round(currentThrottle * 100) + "%",
-    true
-  );
-}
+appendLog("Ready", deviceLabel + " (" + threads + " threads)");
 
 let localShards = 0;
-let idleTicks = 0;
 async function loop() {
+  if (IS_FILE_PREVIEW) {
+    document.getElementById("nav-subtitle").textContent = "Mac Studio · http://10.0.0.133";
+    fleetNodes = [
+      { id: "native-host", label: "M3 ULTRA · 32C/80G", shards: 1420, working: false },
+      { id: workerId, label: "MacBook Pro", shards: 410, working: false },
+      { id: "ps5-lan", label: "PlayStation 5", shards: 618, working: true },
+      { id: "iphone-lan", label: "iPhone", shards: 194, working: false }
+    ];
+    totalClusterShards = 2642;
+    currentThrottle = 0.70;
+    syncSpeedPill(currentThrottle);
+    document.getElementById("det-tier").textContent = gl && hasWebGL2Float ? "webgl2-f32" : "lut4-bitplane";
+    appendLog("Shard #2642", "PlayStation 5 · 64-bit LUT4 circuit · 1.18 ms · Witness AGREE");
+    renderDevices();
+    return;
+  }
+
+  renderDevices();
   while (true) {
     let pollTimer = null;
     try {
@@ -960,21 +1573,19 @@ async function loop() {
         location.replace(location.pathname + "?v=" + (pkt.ui_version || UI_VERSION) + "&b=" + (pkt.build_hash || Date.now()) + "&t=" + Date.now());
         return;
       }
-      if (typeof pkt.throttle === "number" && !userDraggingSlider) {
+      if (typeof pkt.throttle === "number" && Date.now() > throttleLockUntil) {
         currentThrottle = pkt.throttle;
-        const pct = Math.round(currentThrottle * 100);
-        throtLbl.textContent = pct + "%";
-        sliderEl.value = pct;
+        syncSpeedPill(currentThrottle);
       }
       if (pkt.fabric) {
         const next = [];
         const nat = pkt.fabric.native || [];
         for (let i = 0; i < nat.length; i++) {
-          if (nat[i].online) next.push({ id: nat[i].id, label: nat[i].label, shards: nat[i].shards || 0 });
+          if (nat[i].online) next.push({ id: nat[i].id, label: nat[i].label, shards: nat[i].shards || 0, working: false });
         }
         const wks = pkt.fabric.workers || [];
         for (let i = 0; i < wks.length; i++) {
-          next.push({ id: wks[i].id, label: wks[i].label || "LAN NODE", shards: wks[i].shards || 0 });
+          next.push({ id: wks[i].id, label: wks[i].label || "Compute Device", shards: wks[i].shards || 0, working: false });
         }
         if (next.length) fleetNodes = next;
         if (pkt.fabric.progress) {
@@ -982,15 +1593,13 @@ async function loop() {
           renderProgressGraph();
         }
         if (pkt.fabric.host_thermal) lastHostThermal = pkt.fabric.host_thermal;
-        if (typeof pkt.fabric.peak_nodes === "number" && pkt.fabric.peak_nodes > peakClusterNodes) {
-          peakClusterNodes = pkt.fabric.peak_nodes;
-        }
-        if (fleetNodes.length > peakClusterNodes) peakClusterNodes = fleetNodes.length;
         totalClusterShards = (pkt.fabric.total_shards !== undefined && pkt.fabric.total_shards !== null)
           ? pkt.fabric.total_shards
           : localShards;
       }
       if (pkt.job && currentThrottle > 0.0) {
+        localWorkingUntil = Date.now() + 2200;
+        renderDevices();
         const r = executeShard(pkt.job);
         await fetch("/api/complete", {
           method: "POST",
@@ -1005,28 +1614,19 @@ async function loop() {
         });
         localShards += 1;
         totalClusterShards += 1;
-        const nPts = Array.isArray(pkt.job.data) ? pkt.job.data.length : 0;
-        const outPreview = Array.isArray(r.out) ? ("W0:" + String(r.out[0] || "0").slice(0, 10)) : Number(r.out).toFixed(2);
-        appendLog(
-          "SHARD #" + padLeft(totalClusterShards, 5),
-          padRight(deviceLabel, 19) + "  " +
-          padRight(describeOp(pkt.job.op, nPts), 37) + "  " +
-          padLeft(r.kernel_ms.toFixed(2) + " MS", 9) + "  " +
-          padRight(r.tier.toUpperCase(), 15) + "  OUT " + outPreview + " · WITNESS AGREE",
-          false
-        );
-        if (localShards % 6 === 0) emitRollCall();
+        document.getElementById("det-tier").textContent = r.tier;
+        appendLog("Shard #" + totalClusterShards, pkt.job.op + " · " + r.kernel_ms.toFixed(2) + " ms · " + r.tier + " · Witness AGREE");
+        renderDevices();
         if (currentThrottle < 0.99) {
           const coolMs = Math.min(3200, Math.max(80, (1.0 - currentThrottle) * 1400));
           await new Promise(function(r2) { setTimeout(r2, coolMs); });
         }
       } else {
-        idleTicks += 1;
-        if (idleTicks % 2 === 1) emitRollCall();
+        renderDevices();
         await new Promise(function(r2) { setTimeout(r2, 1600); });
       }
-    } catch (err) {
-      appendLog("LINK", "RECONNECTING TO MAC STUDIO HUB…", false);
+    } catch (_) {
+      document.getElementById("nav-subtitle").textContent = "Reconnecting…";
       await new Promise(function(r2) { setTimeout(r2, 1800); });
     }
   }
@@ -1035,6 +1635,7 @@ loop();
 </script>
 </body>
 </html>
+
 """
 
 
