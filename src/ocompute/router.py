@@ -1,6 +1,7 @@
 """Where each stage runs: `via` policies, admission, and automatic placement."""
 from __future__ import annotations
 
+import collections
 import re
 import time
 from dataclasses import dataclass, field, replace
@@ -136,6 +137,16 @@ class Limits:
 class Router:
     def __init__(self, backends: dict[str, Backend], limits: Limits | None = None):
         self.backends, self.limits = backends, limits or Limits()
+        self._specs: collections.OrderedDict[tuple, tuple[ShardSpec | None]] = collections.OrderedDict()
+
+    def spec(self, g: Graph, axis: int | None) -> ShardSpec | None:
+        """How `g` splits along an axis, worked out once."""
+        got = self._specs.get((g.hash, axis))
+        if got is None:
+            got = self._specs[g.hash, axis] = (analyze_shards(g, axis=axis),)
+            while len(self._specs) > 64:
+                self._specs.popitem(last=False)
+        return got[0]
 
     def unhealthy(self, b: Backend, t: Telemetry, g: Graph) -> str | None:
         L = self.limits
@@ -246,7 +257,7 @@ class Router:
 
     def _route_shards(self, g: Graph, p: Policy) -> ExecutionPlan:
         targets = self._named(p)
-        spec = analyze_shards(g, axis=p.opt("axis"))
+        spec = self.spec(g, p.opt("axis"))
         if spec is None:
             if p.strict:
                 raise IRError("cannot shard this graph: no independent axis of length at least 2")
@@ -358,4 +369,4 @@ class Router:
 
 
 def whole(g: Graph) -> Stage:
-    return Stage(g, tuple(f"in{i}" for i in range(len(g.inputs))), tuple(f"out{i}" for i in range(len(g.outputs))))
+    return Stage(g, tuple([f"in{i}" for i in range(len(g.inputs))]), tuple([f"out{i}" for i in range(len(g.outputs))]))

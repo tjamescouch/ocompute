@@ -11,6 +11,7 @@ import functools
 import hashlib
 import json
 import math
+import operator
 import os
 import threading
 from dataclasses import dataclass, field
@@ -35,7 +36,7 @@ class DType:
     bits: int
     param: int = 0  # the modulus of gf, the fraction bits of fixed
 
-    @property
+    @cached_property
     def name(self) -> str:
         if self.kind == "gf":
             return f"gf({self.param})"
@@ -43,7 +44,7 @@ class DType:
             return f"q({self.bits - self.param},{self.param})"
         return {"float": "f", "int": "i", "uint": "u", "bool": "u"}[self.kind] + str(self.bits)
 
-    @property
+    @cached_property
     def storage(self) -> np.dtype:
         if self.kind == "bool":
             return np.dtype(np.uint8)
@@ -60,18 +61,20 @@ class DType:
     def __repr__(self) -> str:
         return self.name
 
-    def encode(self, value) -> np.ndarray:
-        """A host array in this carrier's storage; refuses lossy conversion."""
+    def encode(self, value, new=np.empty) -> np.ndarray:
+        """A host array of its own in this carrier's storage, made by `new` if it is large; refuses lossy conversion."""
         a = np.asarray(value)
         if a.dtype.kind not in "biuf":
             raise IRError(f"{self} cannot hold a value of type {type(value).__name__ if a.dtype.kind == 'O' else a.dtype}")
         if self.kind == "bool":
             if a.dtype != bool and not np.isin(a, (0, 1)).all():
                 raise IRError("u1 input holds values other than 0 and 1")
-            return a.astype(np.uint8)
+            return _copy(a.view(np.uint8), new) if a.dtype == bool and _clean(a) else a.astype(np.uint8)
         if self.kind == "gf":
             if a.dtype.kind not in "iub":
                 raise IRError(f"{self} input must be integers, got {a.dtype}")
+            if a.dtype == np.uint32 and a.size and a.max() < self.param:
+                return _copy(a, new)
             return np.mod(a, self.param).astype(np.uint32)
         if self.kind == "fixed":
             scaled = np.rint(np.asarray(a, np.float64) * (1 << self.param))
@@ -85,7 +88,7 @@ class DType:
             info = np.iinfo(self.storage)
             if a.size and (int(a.min()) < info.min or int(a.max()) > info.max):
                 raise IRError(f"input does not fit in {self}")
-        return _copy(a) if a.dtype == self.storage and a.nbytes >= 1 << 22 else a.astype(self.storage)
+        return _copy(a, new) if a.dtype == self.storage else a.astype(self.storage)
 
     def holds(self, a: np.ndarray) -> bool:
         """Whether every storage word in `a` is a value of this carrier."""
@@ -101,7 +104,7 @@ class DType:
     def decode(self, a: np.ndarray) -> np.ndarray:
         """The value a caller sees: bools for u1, reals for fixed point."""
         if self.kind == "bool":
-            return a.astype(bool)
+            return a.view(bool) if _clean(a) else a.astype(bool)
         if self.kind == "fixed":
             return a.astype(np.float64) / (1 << self.param)
         return a
@@ -112,10 +115,17 @@ i32, i64, u32, u64 = DType("int", 32), DType("int", 64), DType("uint", 32), DTyp
 u1 = DType("bool", 1)
 
 
-def _copy(a: np.ndarray) -> np.ndarray:
-    """`a.copy()` by several threads: most of the time goes on touching new pages."""
+def _clean(a: np.ndarray) -> bool:
+    """Whether these bytes are all 0 or 1, as numpy's own bools are."""
+    return a.size == 0 or a.view(np.uint8).max() <= 1
+
+
+def _copy(a: np.ndarray, new=np.empty) -> np.ndarray:
+    """A copy of `a` in an array made by `new`, by several threads if that is worth starting them."""
+    if a.nbytes < 1 << 20:
+        return a.astype(a.dtype)
     a = np.ascontiguousarray(a)
-    out, k = np.empty_like(a), min(4, os.cpu_count() or 1)
+    out, k = new(a.shape, a.dtype), min(4, os.cpu_count() or 1) if a.nbytes >= 1 << 24 else 1
     x, y = a.reshape(-1), out.reshape(-1)
     cuts = [x.size * i // k for i in range(k + 1)]
     ts = [threading.Thread(target=np.copyto, args=(y[i:j], x[i:j])) for i, j in zip(cuts[1:], cuts[2:])]
@@ -176,11 +186,13 @@ def dtype_of(name: str) -> DType:
 
 
 def infer_dtype(a: np.ndarray) -> DType:
-    table = {"f2": f16, "f4": f32, "f8": f64, "i4": i32, "i8": i64, "u4": u32, "u8": u64, "b1": u1}
-    key = a.dtype.str[1:]
-    if key not in table:
+    d = _CARRIERS.get(a.dtype.str[1:])
+    if d is None:
         raise IRError(f"no carrier for numpy dtype {a.dtype}; pass oc.array(x, dtype)")
-    return table[key]
+    return d
+
+
+_CARRIERS = {"f2": f16, "f4": f32, "f8": f64, "i4": i32, "i8": i64, "u4": u32, "u8": u64, "b1": u1}
 
 
 # ---------------------------------------------------------------- semirings
@@ -223,7 +235,7 @@ def _check_op(op: str, d: DType) -> None:
 # ---------------------------------------------------------------- nodes
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True, eq=False, init=False)
 class Node:
     op: str
     args: tuple["Node", ...]
@@ -235,20 +247,37 @@ class Node:
 
     __array_ufunc__ = None  # numpy defers to our operators
 
+    def __init__(self, op, args, dtype, shape, attrs=(), data=None, body=None):
+        d = self.__dict__  # past the frozen `__setattr__`, in half the time that dataclass's own takes
+        d["op"], d["args"], d["dtype"], d["shape"], d["attrs"], d["data"], d["body"] = op, args, dtype, shape, attrs, data, body
+
     def attr(self, key):
         return dict(self.attrs)[key]
 
     @cached_property
     def hash(self) -> str:
-        h = hashlib.sha256()
-        h.update(repr((self.op, self.dtype.name, self.shape, self.attrs)).encode())
+        head, args = repr((self.op, self.dtype.name, self.shape, self.attrs)).encode(), b""
+        for a in self.args:
+            args += bytes.fromhex(a.hash)
+        if self.data is None and self.body is None:
+            return hashlib.sha256(head + args).hexdigest()
+        h = hashlib.sha256(head)
         if self.data is not None:
             h.update(np.ascontiguousarray(self.data))
         if self.body is not None:
             h.update(self.body.hash.encode())
-        for a in self.args:
-            h.update(bytes.fromhex(a.hash))
+        h.update(args)
         return h.hexdigest()
+
+    @cached_property
+    def same(self):
+        """The one real value that a constant has everywhere, or None."""
+        if self.op == "broadcast":
+            return self.args[0].same
+        if self.op != "const" or self.data is None:
+            return None
+        v = self.dtype.decode(self.data)
+        return v.flat[0].item() if (v == v.flat[0]).all() else None
 
     @property
     def size(self) -> int:
@@ -323,7 +352,7 @@ class Node:
 def _mk(op, args, dtype, shape, body=None, data=None, **attrs) -> Node:
     if 0 in shape:
         raise IRError(f"{op}: empty shapes are not supported, got {tuple(shape)}")
-    return Node(op, tuple(args), dtype, tuple(int(s) for s in shape), tuple(sorted(attrs.items())), data, body)
+    return Node(op, tuple(args), dtype, tuple(map(int, shape)), tuple(sorted(attrs.items())) if attrs else (), data, body)
 
 
 def input_(i: int, dtype: DType, shape: Sequence[int]) -> Node:
@@ -333,6 +362,8 @@ def input_(i: int, dtype: DType, shape: Sequence[int]) -> Node:
 def const(value, dtype: DType | None = None) -> Node:
     if isinstance(value, Node):
         return value
+    if type(value) in (int, float, bool):
+        return _number(value, dtype, str(value))
     a = np.asarray(value)
     dtype = dtype or infer_dtype(a)
     data = np.ascontiguousarray(dtype.encode(a)).reshape(a.shape)
@@ -342,11 +373,12 @@ def const(value, dtype: DType | None = None) -> Node:
     return _mk("const", (), dtype, a.shape, data=data)
 
 
-def _is_const(n: Node, v) -> bool:
-    """A constant equal everywhere to v (v is a real value, not a storage word)."""
-    if n.op == "broadcast":
-        return _is_const(n.args[0], v)
-    return n.op == "const" and n.data is not None and bool((n.dtype.decode(n.data) == v).all())
+@functools.lru_cache(1024, typed=True)
+def _number(value, dtype: DType | None, text: str) -> Node:
+    """One node for each Python number. `text` tells -0.0 from 0.0."""
+    n = const(np.asarray(value), dtype)
+    n.data.flags.writeable = False  # every graph with this number shares it
+    return n
 
 
 def _lift(a, b) -> tuple[Node, Node]:
@@ -356,6 +388,8 @@ def _lift(a, b) -> tuple[Node, Node]:
         b = const(b, a.dtype)
     if a.dtype != b.dtype:
         raise IRError(f"carriers differ: {a.dtype} and {b.dtype}; cast one explicitly")
+    if a.shape == b.shape:
+        return a, b
     try:
         shape = np.broadcast_shapes(a.shape, b.shape)
     except ValueError as e:
@@ -365,7 +399,7 @@ def _lift(a, b) -> tuple[Node, Node]:
 
 def _fold(op: str, args: Sequence[Node], dtype, attrs) -> Node | None:
     """Fold small exact constants with the reference interpreter."""
-    if all(a.op == "const" for a in args) and args[0].size <= 4096 and all(a.dtype.exact for a in args) and dtype.exact:
+    if args[0].op == "const" and all(a.op == "const" for a in args) and args[0].size <= 4096 and all(a.dtype.exact for a in args) and dtype.exact:
         from .interp import eval_op
 
         n = _mk(op, args, dtype, args[0].shape, **attrs)
@@ -398,22 +432,24 @@ def binary(op: str, a, b) -> Node:
         return f
     # Identities. x*0 -> 0 only where it is exact (not for floats: nan, -0).
     for x, y in ((a, b), (b, a)):
-        if op == "mul" and _is_const(y, 1):
+        if (c := y.same) is None:
+            continue
+        if op == "mul" and c == 1:
             return x
-        if op == "mul" and d.exact and _is_const(y, 0):
+        if op == "mul" and d.exact and c == 0:
             return y
-        if op in ("add", "xor", "or") and d.exact and _is_const(y, 0):
+        if op in ("add", "xor", "or") and d.exact and c == 0:
             return x
-        if op == "and" and _is_const(y, 0):
+        if op == "and" and c == 0:
             return y
-        if d.kind == "bool" and _is_const(y, 1):
+        if d.kind == "bool" and c == 1:
             if op == "and":
                 return x
             if op == "or":
                 return y
             if op == "xor":
                 return ~x
-    if op == "sub" and d.exact and _is_const(b, 0):
+    if op == "sub" and d.exact and b.same == 0:
         return a
     if a.hash == b.hash:
         if op in ("and", "or", "min", "max"):
@@ -444,11 +480,12 @@ def where(c: Node, a, b) -> Node:
     if c.dtype != u1:
         raise IRError(f"where: the condition must be u1, got {c.dtype}")
     a, b = _lift(a, b)
-    shape = np.broadcast_shapes(c.shape, a.shape)
-    c, a, b = (broadcast(x, shape) for x in (c, a, b))
+    if c.shape != a.shape:
+        shape = np.broadcast_shapes(c.shape, a.shape)
+        c, a, b = (broadcast(x, shape) for x in (c, a, b))
     if a.hash == b.hash:
         return a
-    return _mk("select", (c, a, b), a.dtype, shape)
+    return _mk("select", (c, a, b), a.dtype, a.shape)
 
 
 def cast(a: Node, d: DType) -> Node:
@@ -466,11 +503,11 @@ def cast(a: Node, d: DType) -> Node:
 
 
 def broadcast(a: Node, shape: Sequence[int]) -> Node:
-    shape = tuple(int(s) for s in shape)
+    shape = tuple(map(int, shape))
     if a.shape == shape:
         return a
     try:
-        ok = np.broadcast_shapes(a.shape, shape) == shape
+        ok = (not a.shape and min(shape) > 0) or np.broadcast_shapes(a.shape, shape) == shape
     except ValueError:
         ok = False
     if not ok:
@@ -670,11 +707,12 @@ def iterate(fn: Callable, state, steps: int):
         return input_(1 + k + list(lifted).index(n.hash), n.dtype, n.shape)
 
     for n in topo(out):
-        literal[n.hash] = n.op == "const" or (n.op in VIEWS and all(literal[a.hash] for a in n.args))
-        if n.hash in own:
-            memo[n.hash] = input_(own[n.hash], n.dtype, n.shape)
-        elif any(a.hash in memo for a in n.args):
-            memo[n.hash] = with_args(n, [resolve(a) for a in n.args])
+        h = n.hash
+        literal[h] = n.op == "const" or (n.op in VIEWS and all(literal[a.hash] for a in n.args))
+        if h in own:
+            memo[h] = input_(own[h], n.dtype, n.shape)
+        elif any([a.hash in memo for a in n.args]):
+            memo[h] = with_args(n, [resolve(a) for a in n.args])
     outs = [resolve(o) for o in out]
     caps = list(lifted.values())
     body = Graph(tuple([(i32, ())] + [(x.dtype, x.shape) for x in init + caps]), tuple(outs))
@@ -687,7 +725,7 @@ _nesting = threading.local()
 
 
 def with_args(n: Node, args: Sequence[Node]) -> Node:
-    if all(x is y for x, y in zip(args, n.args)):
+    if all(map(operator.is_, args, n.args)):
         return n
     return Node(n.op, tuple(args), n.dtype, n.shape, n.attrs, n.data, n.body)
 
@@ -699,15 +737,15 @@ def topo(outs: Iterable[Node]) -> list[Node]:
     """Every node once (by content), arguments first; iterative, so depth is free."""
     seen: set[str] = set()
     order: list[Node] = []
-    stack = [(o, False) for o in reversed(list(outs))]
+    stack: list[Node | None] = [*outs][::-1]
     while stack:
-        n, ready = stack.pop()
-        if ready:
-            order.append(n)
+        n = stack.pop()
+        if n is None:  # the arguments of the one below are all there
+            order.append(stack.pop())
         elif n.hash not in seen:
             seen.add(n.hash)
-            stack.append((n, True))
-            stack.extend((a, False) for a in reversed(n.args) if a.hash not in seen)
+            stack += n, None
+            stack += n.args[::-1]
     return order
 
 
@@ -733,11 +771,11 @@ class Graph:
                 out |= n.body.dtypes - {i32}
         return out
 
-    @property
+    @cached_property
     def shape_signature(self) -> str:
         return ";".join(f"{d.name}{list(s)}" for d, s in self.inputs)
 
-    @property
+    @cached_property
     def precision(self) -> str:
         return "+".join(sorted({d.name for d in self.dtypes if d not in (i32, u1)}) or sorted(d.name for d in self.dtypes))
 
@@ -760,6 +798,10 @@ class Graph:
         return _degree(self, [1] * len(self.inputs))
 
     def cost(self) -> dict:
+        return {**self._cost}
+
+    @cached_property
+    def _cost(self) -> dict:
         moved = sum(math.prod(s) * d.storage.itemsize for d, s in self.inputs)
         moved += sum(o.size * o.dtype.storage.itemsize for o in self.outputs)
         return {

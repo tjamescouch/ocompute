@@ -9,7 +9,7 @@ import numpy as np
 from .. import memory, swar, thermal
 from ..codegen import DIALECTS, Kernel, lower
 from ..ir import Graph
-from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry
+from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry, remembers_absence
 from .cpu import run_program
 
 FLUSH = 256  # bound the lazy graph of a long loop without splitting ~200-step stencils
@@ -59,6 +59,7 @@ class MetalBackend(Backend):
             if api("get_cache_memory")() > KEEP_BYTES or memory.available() < memory.reserve():
                 api("clear_cache")()
 
+    @remembers_absence
     def probe(self) -> Telemetry:
         try:
             self._load()

@@ -1,6 +1,7 @@
 """The contract every execution target meets: probe, compile, execute."""
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import threading
@@ -13,6 +14,7 @@ from .. import thermal
 from ..ir import Graph
 
 PROTOCOL = 3  # what a worker and its caller must agree on
+ABSENT_S = 2.0  # how long a target that is missing is not looked for again
 
 
 class BackendError(RuntimeError):
@@ -58,6 +60,18 @@ class RawResult:
     label: str = ""  # overrides the artifact's label when only the run knows it
 
 
+def remembers_absence(probe):
+    """For a `probe` that tries an import: looking for a package that is not there takes longer than a small program."""
+    @functools.wraps(probe)
+    def look(self) -> Telemetry:
+        at, t = self.__dict__.get("absent", (0.0, None))
+        if t is None or time.monotonic() - at > ABSENT_S:
+            t = probe(self)
+            self.absent = time.monotonic(), None if t.available else t
+        return t
+    return look
+
+
 class Backend:
     name = "?"
     label = "?"
@@ -65,6 +79,7 @@ class Backend:
     off_lan = False  # data leaves the local network
     local = True  # shares this host's thermals and memory
     auto = True  # `via auto` may choose it
+    takes_lent = False  # makes its own copy of what `hostmem.Inputs` lends
     host = "local"  # the machine whose heat this target shares
     # Rough figures for automatic placement, in seconds, scalar ops/s, bytes/s.
     latency_s, ops_per_s, bytes_per_s = 0.0, 1e9, 1e10

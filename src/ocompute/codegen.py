@@ -7,6 +7,8 @@ the kernel text differs. No other module emits kernel source.
 """
 from __future__ import annotations
 
+import collections
+import itertools
 import math
 import re
 from dataclasses import dataclass, field
@@ -41,6 +43,7 @@ class Kernel:
     grain: int = 1  # a range handed to one thread starts and ends on a multiple of this
     units: dict[int, int] = field(default_factory=dict)  # read -> u: element i reads only inside its own block of u
     relaxed: bool = False  # a float sum, whose terms may be fused and regrouped
+    threads: int = 0  # how many to start, when that is not `size`: whole blocks of SIDE by SIDE
 
 
 @dataclass
@@ -165,6 +168,7 @@ typedef unsigned int uint; typedef uint64_t ulong; typedef unsigned char uchar;
     # The most terms that one thread adds up, taken from all along the sum, so that threads which run
     # together read what lies together. 0: neighbouring terms, about as many as there are such threads.
     fan = 0
+    tile = None  # for cards: how to cut up a matrix product
     fn = "static inline "
     mathfn = {"f32": "{}f({})", "f64": "{}({})", "f16": "(_Float16){}f((float)({}))"}
 
@@ -311,6 +315,7 @@ class CudaDialect(CLike):
     uwide = "unsigned long long"
     long_suffix = "ll"
     fn = "__device__ inline "
+    vectors = ("float", "double", "int", "uint")  # with float2, float4 and so on
     # A host's own headers may already have `ulong` as another 64-bit type.
     header = ("typedef unsigned int uint; typedef unsigned long long oc_ulong; typedef unsigned char uchar;\n"
               "#define ulong oc_ulong\n") + _CUDA_HALF
@@ -319,6 +324,21 @@ class CudaDialect(CLike):
         if d.name == "f16":
             return f"half({float(v)!r}f)"
         return f"{int(v)}ull" if d.name == "u64" else super().literal(d, v)
+
+    def tile(self, d, plus, size):
+        """For a matrix product with `size` elements: the rows and columns that one thread keeps, and how many
+        terms are fetched at a time. As measured on a Tesla T4."""
+        if plus != "add" or d.bits != 32 or d.kind not in ("float", "int", "uint"):
+            return 4, 2, 16
+        return (4, 4, 16) if size < 1 << 20 else (8, 8, 8) if size < 1 << 24 else (16, 8, 8)
+
+    def unit(self, plus, d):
+        """What a fold may start from: `plus` of it and any x is x."""
+        if d.kind == "float":
+            inf = f"{self.type(d)}({'1.0/0.0' if d.bits == 64 else '1.0f/0.0f'})"
+            return {"add": self.literal(d, -0.0), "min": inf, "max": f"-{inf}"}[plus]
+        sign = d.kind in ("int", "fixed")
+        return self.literal(d, {"min": 2 ** (d.bits - sign) - 1, "max": -(2 ** (d.bits - 1)) if sign else 0}.get(plus, 0))
 
     def kernel(self, name, reads, outs, size, body, relaxed, lanes=1):
         args = [f"const {self.storage(d)}* b{i}" for i, d in enumerate(reads)]
@@ -800,6 +820,7 @@ class _Body:
 # ---------------------------------------------------------------- graph -> program
 
 CHUNK = 1024
+SIDE = 16  # of a square block of threads
 
 
 def _short(n: Node) -> bool:
@@ -843,11 +864,24 @@ class _Lowering:
             if o.op in ELEMENTWISE and o.hash not in users and o.hash not in self.place:
                 ends.setdefault(o.shape, {})[o.hash] = o
         late = {h for group in ends.values() for h in group}
+
+        def kept(n: Node) -> bool:
+            """Whether `n`, which is worked out element by element, gets a buffer of its own."""
+            us = users.get(n.hash, [])
+            if n.hash in outs or n.op in VIEWS:
+                return n.hash in outs or any(u.op == "loop" for u in us)
+            shared = len(us) > 1 and any(u.op not in ELEMENTWISE for u in us)
+            return shared or any(u.op in ("contract", "loop") or (u.op == "take" and not _gathers(u, n)) for u in us)
+
+        folds: dict[tuple, collections.deque[Node]] = {}  # those that may go into one kernel, in order
+        like = lambda m: (m.dtype, m.args[0].shape, m.attrs)  # noqa: E731
+        for n in g.nodes if self.D.fan else ():
+            if n.op == "reduce" and (n.dtype != f16 or n.attr("reducer") != "add"):
+                folds.setdefault(like(n), collections.deque()).append(n)
         for n in g.nodes:
             if n.hash in self.place or n.op == "const" or n.hash in late:
                 continue
             us = users.get(n.hash, [])
-            shared = len(us) > 1 and any(u.op not in ELEMENTWISE for u in us)
             if n.op == "loop":
                 self.loop(n)
             elif n.op == "proj":
@@ -856,12 +890,10 @@ class _Lowering:
                 self.contract(n)
             elif n.op == "reduce":
                 if not (self.D.nested and n.hash not in outs and n.dtype != f16 and _short(n) and all(u.op in ELEMENTWISE for u in us)):
-                    self.reduce(n)
+                    self.reduce(n, self.alike(n, folds.get(like(n), ()), kept))
             elif n.op in ("argmin", "argmax"):
                 self.arg(n)
-            elif n.hash in outs or (n.op not in VIEWS and (shared or any(u.op in ("contract", "loop") or (u.op == "take" and not _gathers(u, n)) for u in us))):
-                self.materialize(n)
-            elif n.op in VIEWS and any(u.op == "loop" for u in us):
+            elif kept(n):
                 self.materialize(n)
         for shape, all_ in ends.items():
             for at in range(0, len(all_), self.D.max_buffers):
@@ -876,7 +908,7 @@ class _Lowering:
                 self.place.update((n.hash, first + k) for k, n in enumerate(group))
         return [self.materialize(o) for o in g.outputs]
 
-    def add(self, b: _Body, d: DType, size: int, v: str | None, relaxed=False, more=(), lanes=1, work=0, **k) -> int:
+    def add(self, b: _Body, d: DType, size: int, v: str | None, relaxed=False, more=(), lanes=1, work=0, threads=0, **k) -> int:
         """Emit a kernel. `v` is the value to store, or None if the body stores it. `more` are
         further outputs, each in a buffer of its own, or with `lanes` one after another in one."""
         body = b.finish((d, v), *more) if v is not None else b.finish()
@@ -885,8 +917,8 @@ class _Lowering:
         self.names[0] += 1
         name = f"k{self.names[0]}"
         reads = [self.buffers[r].dtype for r in b.reads]
-        src = self.D.kernel(name, reads, [d, *(t for t, _ in more)], size, body, relaxed, lanes) if self.D.many else self.D.kernel(name, reads, d, size, body, relaxed)
-        self.steps.append(Kernel(name, src, list(b.reads), out, size, rest, work, units=b.units, relaxed=relaxed, **k))
+        src = self.D.kernel(name, reads, [d, *(t for t, _ in more)], threads or size, body, relaxed, lanes) if self.D.many else self.D.kernel(name, reads, d, size, body, relaxed)
+        self.steps.append(Kernel(name, src, list(b.reads), out, size, rest, work, units=b.units, relaxed=relaxed, threads=threads, **k))
         return out
 
     def guard(self, build, roots: list[Node]) -> int:
@@ -895,7 +927,7 @@ class _Lowering:
             before = len(self.buffers), dict(self.place)
             b, args = build()
             if len(b.reads) + 1 <= self.D.max_buffers:
-                return self.add(b, *args)
+                return self.add(b, *args[0], **args[1]) if isinstance(args[0], tuple) else self.add(b, *args)
             del self.buffers[before[0]:]
             self.place = before[1]
             self.spill(roots)
@@ -972,7 +1004,28 @@ class _Lowering:
             hi = b.bind(b.D.index_t, b.D.cond(f"{b.s(end)} < {b.s(R)}", b.s(end), b.s(R)), "i")
         return lo, hi, 1
 
-    def reduce(self, n: Node):
+    def alike(self, n: Node, others, kept) -> list[Node]:
+        """Folds among the next few of `others` that can be worked out now and share terms with `n`, such as
+        the x, y and z of a force: one loop then does for all what each would do again."""
+        def inside(m: Node) -> set:
+            """What would be worked out within the kernel of `m`, or nothing if it has to wait for another kernel."""
+            seen, todo = set(), [m.args[0]]
+            while todo:
+                x = todo.pop()
+                if x.hash not in seen and x.hash not in self.place and x.same is None:
+                    if x.op in ("contract", "reduce", "argmin", "argmax", "loop", "proj") or kept(x) or len(seen) > 200:
+                        return set()
+                    seen.add(x.hash)
+                    todo += x.args
+            return seen
+
+        while others and others[0].hash in self.place:
+            others.popleft()
+        near = [m for m in itertools.islice(others, 16) if m is not n and m.hash not in self.place]
+        mine = inside(n) if near else ()
+        return [m for m in near if mine and mine & inside(m)][:7]
+
+    def reduce(self, n: Node, also=()):
         a, axes, op, D = n.args[0], n.attr("axes"), n.attr("reducer"), self.D
         if n.dtype == f16 and op == "add":
             return self.half_sum(n, ir.reduce(op, ir.cast(a, f32), axes))
@@ -983,7 +1036,7 @@ class _Lowering:
         C = -(-R // L)
         relaxed = n.dtype.kind == "float"
         # A few long rows, such as the x, y and z of a force, are folded side by side: they often share terms.
-        M = n.shape[0] if D.many and n.ndim > 1 and 2 <= n.shape[0] <= 4 and n.size >= 64 * n.shape[0] else 1
+        M = n.shape[0] if D.many and not also and n.ndim > 1 and 2 <= n.shape[0] <= 4 and n.size >= 64 * n.shape[0] else 1
         shape = n.shape[1:] if M > 1 else n.shape
         size = n.size // M
         across = D.fan and a.ndim - 1 not in axes  # threads side by side take different sums, not parts of one
@@ -1004,14 +1057,14 @@ class _Lowering:
                 for m in range(M):
                     for k, i in zip(keep, (m, *oidx) if M > 1 else oidx):
                         full[k] = i
-                    vals.append(b.value(a, tuple(full)))
+                    vals += [b.value(x.args[0], tuple(full)) for x in (n, *also)]
                 return vals
 
             lo, hi, by = self.span(b, c, L, R)
             v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, by)), hi, by)
             return b, (n.dtype, size * C, v[0], relaxed, [(n.dtype, x) for x in v[1:]], M, a.size)
 
-        part = self.guard(build, [a])
+        part = self.guard(build, [a, *(x.args[0] for x in also)])
         while C > 1:  # fold what the chunks came to, in chunks again if there are many
             R, L = C, D.fan if D.fan and C > 2 * D.fan else C
             C = -(-R // L)
@@ -1024,11 +1077,11 @@ class _Lowering:
                 o, c = b.root_idx if C > 1 else (b.root_idx[0], 0)
                 base, apart = b.imul(o, R), 1
             lo, hi, by = self.span(b, c, L, R)
-            name = b.buffer(part)
-            at = lambda r: [b.bind(D.type(n.dtype), D.load(n.dtype, name, b.s(b.iadd(base, b.imul(r, apart)))))]  # noqa: E731, B023
-            v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, by)), hi, by)[0]
-            part = self.add(b, n.dtype, n.size * C, v, relaxed)
-        self.place[n.hash] = part
+            names = [b.buffer(part + k) for k in range(len(also) + 1)]
+            at = lambda r: [b.bind(D.type(n.dtype), D.load(n.dtype, x, b.s(b.iadd(base, b.imul(r, apart))))) for x in names]  # noqa: E731, B023
+            v = self.combine(b, n, op, at(lo), at, b.s(b.iadd(lo, by)), hi, by)
+            part = self.add(b, n.dtype, n.size * C, v[0], relaxed, [(n.dtype, x) for x in v[1:]])
+        self.place.update((x.hash, part + k) for k, x in enumerate((n, *also)))
 
     def contract(self, n: Node):
         A, B = n.args
@@ -1039,6 +1092,11 @@ class _Lowering:
         if D.nested and B.shape[1] >= 16:
             self.place[n.hash] = self.rows(n, plus, times)
             return
+        if D.tile and min(*n.shape, K) >= 32:
+            r, c, *_ = tile = D.tile(n.dtype, plus, n.size)
+            if n.size >= 4 * r * c * SIDE**2:
+                self.place[n.hash] = self.tiles(n, plus, times, *tile)
+                return
         rhs = transpose(B)
         if D.transpose_rhs and B.shape[1] > 1:
             self.materialize(rhs)
@@ -1061,6 +1119,92 @@ class _Lowering:
             return b, (d, n.size, self.combine(b, n, plus, term(0), term, b.s(1), b.s(K))[0], d.kind == "float")
 
         self.place[n.hash] = self.guard(build, [A, rhs])
+
+    def tiles(self, n: Node, plus: str, times: str, r: int, c: int, deep: int) -> int:
+        """A contraction in square blocks of threads, for a card. A thread keeps a few rows and columns of
+        the answer in registers, and its block shares what it needs of `a` and `b`, a few terms at a time,
+        so that an element is fetched once for a block and not once for each thread."""
+        (A, B), D, d = n.args, self.D, n.dtype
+        (I, K), J = A.shape, B.shape[1]
+        H, W, all_ = SIDE * r, SIDE * c, SIDE**2
+        t, gf = D.type(d), d.kind == "gf"
+        fold = (2**63 // d.param) * d.param if gf else 0  # a multiple of p, taken off before 64 bits run over
+        free = (2**64 - fold) // (d.param - 1) ** 2 if gf else 0  # products that fit in between
+
+        def build():
+            b = _Body(self, None)
+            # A thread reads up to 16 bytes at once, and threads side by side read and write in different banks of this memory.
+            vr, vc = [next(v for v in (4, 2, 1) if m % v == 0 and (v == 1 or d.bits * v <= 128 and t in D.vectors)) for m in (r, c)]
+            tr, tc = [f"{t}{v}" if v > 1 else t for v in (vr, vc)]
+            b.emit(f"__shared__ {tr} left[{H // vr}][{deep}];")
+            b.emit(f"__shared__ {tc} right[{deep}][{W // vc}];")
+            block, me = b.idiv("gid", all_), b.imod("gid", all_)
+            top, side = b.imul(b.idiv(block, -(-J // W)), H), b.imul(b.imod(block, -(-J // W)), W)
+            across, down = b.imod(me, SIDE), b.idiv(me, SIDE)
+            accs = [[b.fresh("a") for _ in range(c)] for _ in range(r)]
+            for a in sum(accs, []):
+                b.emit(D.var(D.uwide if gf else t, a, "0" if gf else D.unit(plus, d)))
+
+            def fetch(name, X, k0, m, wide, start, end):
+                q = b.fresh("q")
+                b.open(D.forloop(q, me, f"{m * wide}u", all_))
+                # Neighbouring threads fetch neighbours: terms of a row on the left, columns on the right.
+                k, at = (b.imod(q, m), b.idiv(q, m)) if name == "left" else (b.idiv(q, wide), b.imod(q, wide))
+                to, term = b.iadd(start, at), b.iadd(k0, k)
+                if end % wide:
+                    b.open(f"if ({b.s(to)} < {end}u) {{")
+                if name == "left":
+                    i, lane = b.iadd(b.imul(b.idiv(at, vr), deep), k), b.imod(at, vr)
+                else:
+                    j = b.imod(at, c)
+                    i, lane = b.iadd(b.imul(k, W // vc), b.iadd(b.imul(b.idiv(j, vc), SIDE), b.idiv(at, c))), b.imod(j, vc)
+                v = vr if name == "left" else vc
+                b.emit(f"(({t}*){name})[{b.s(b.iadd(b.imul(i, v), lane))}] = {b.value(X, (to, term) if name == 'left' else (term, to))};")
+                if end % wide:
+                    b.close()
+                b.close()
+
+            def deal(k0, m):
+                b.emit("__syncthreads();")
+                fetch("left", A, k0, m, H, top, I)
+                fetch("right", B, k0, m, W, side, J)
+                b.emit("__syncthreads();")
+                k = b.fresh("k")
+                b.emit("#pragma unroll")
+                b.open(D.forloop(k, 0, f"{m}u"))
+                u = [b.bind(tr, f"left[{b.s(b.iadd(b.imul(down, r // vr), i))}][{k}]") for i in range(r // vr)]
+                v = [b.bind(tc, f"right[{k}][{b.s(b.iadd(across, j * SIDE))}]") for j in range(c // vc)]
+                u, v = [[x + lane for x in xs for lane in ((".x", ".y", ".z", ".w")[:n] if n > 1 else ("",))] for xs, n in ((u, vr), (v, vc))]
+                for i in range(r):
+                    for j in range(c):
+                        a = accs[i][j]
+                        if gf:
+                            b.emit(f"{a} += ({D.uwide}){u[i]} * {v[j]};")
+                            if free < m:
+                                b.emit(f"if ({k} % {free}u == {free - 1}u && {a} >= {fold}ull) {a} -= {fold}ull;")
+                        else:
+                            b.emit(f"{a} = {b.scalar(plus, d, d, [a, b.bind(t, b.scalar(times, d, d, [u[i], v[j]]))])};")
+                b.close()
+                if gf and (free >= m or m % free):
+                    for a in sum(accs, []):
+                        b.emit(f"if ({a} >= {fold}ull) {a} -= {fold}ull;")
+
+            whole = K - K % deep
+            if whole:
+                k0 = b.fresh("k")
+                b.open(D.forloop(k0, 0, f"{whole}u", deep))
+                deal(k0, deep)
+                b.close()
+            if K % deep:
+                deal(whole, K % deep)
+            for i in range(r):
+                for j in range(c):
+                    row, col, a = b.iadd(b.iadd(top, b.imul(down, r)), i), b.iadd(b.iadd(side, b.imul(across, c)), j), accs[i][j]
+                    at = b.iadd(b.imul(row, J), col)
+                    b.emit(f"if ({row} < {I}u && {col} < {J}u) {D.store(d, at, f'(uint)({a} % {d.param}u)' if gf else a)}")
+            return b, ((d, n.size, None, d.kind == "float" and plus == "add"), dict(threads=-(-I // H) * -(-J // W) * all_))
+
+        return self.guard(build, [A, B])
 
     def rows(self, n: Node, plus: str, times: str) -> int:
         """A contraction a row at a time: `row += a[i, k] * b[k, :]`, in order of k.

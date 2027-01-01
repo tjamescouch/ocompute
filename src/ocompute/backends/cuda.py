@@ -6,16 +6,27 @@ from contextlib import contextmanager, suppress
 
 import numpy as np
 
-from .. import memory, swar, thermal
-from ..codegen import DIALECTS, Program, lower
+from .. import hostmem, memory, swar, thermal
+from ..codegen import DIALECTS, SIDE, Program, lower
 from ..ir import Graph
-from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry
+from .base import Artifact, Backend, BackendError, RawResult, Telemetry, host_telemetry, remembers_absence
 from .cpu import run_program
 from .metal import FLUSH, KEEP_BYTES, flush_after
 
 SPARE = 256 << 20  # of the card's memory, left to its driver
-BLOCK = 256  # threads that are placed on the card together
+BLOCK = SIDE**2  # threads that are placed on the card together
 TURNS = 1 << 16  # loop counters sent to the card at a time
+ASK_S = 0.5  # how long the router goes by one reading of the card's free memory; a large program asks again
+PIECE = 1 << 19  # bytes of an argument that are copied, and then sent while the next are copied
+
+
+def _copy(rt, stream, to: int, at: int, size: int, way: int) -> None:
+    """Copy in turn with the kernels of `stream`. Where that is the default one, a single call to the driver does it."""
+    if stream.ptr:
+        rt.memcpyAsync(to, at, size, way, stream.ptr)
+        stream.synchronize()
+    else:
+        rt.memcpy(to, at, size, way)
 
 
 def _bytes(buffers) -> int:
@@ -27,26 +38,32 @@ class CudaBackend(Backend):
     label = "cuda-jit"
     capabilities = frozenset({"cuda", "gpu", "fp64", "exact"})
     latency_s, ops_per_s, bytes_per_s = 4e-4, 2e12, 1e10
+    takes_lent = True
 
     def __init__(self):
         super().__init__()
         self._cp = None
+        self._free = (-1.0, 0)  # when the card was last asked, and its answer
 
     def _load(self):
         if self._cp is None:
             import cupy
 
             self.device = cupy.cuda.runtime.getDeviceProperties(0)["name"].decode()  # raises if there is no card
+            hostmem.MOST = min(hostmem.MOST, memory.total() // 8)
+            hostmem.use("locked", cupy.cuda.PinnedMemory, lambda m: m.ptr)
             self._cp = cupy
         return self._cp
 
+    @remembers_absence
     def probe(self) -> Telemetry:
         try:
-            free = self._room(self._load())
+            if (now := time.monotonic()) - self._free[0] > ASK_S:
+                self._free = now, self._room(self._load())
         except Exception as e:  # CuPy raises its own types when the driver is absent
             return Telemetry(False, f"CuPy or an NVIDIA GPU is missing: {type(e).__name__}")
         host = host_telemetry()
-        host["mem_free"] = min(host["mem_free"], free)
+        host["mem_free"] = min(host["mem_free"], self._free[1])
         return Telemetry(True, "", self.device, **host)
 
     def refuses(self, g: Graph):
@@ -87,7 +104,8 @@ class CudaBackend(Backend):
                 pool.free_all_blocks()
         except (RuntimeError, MemoryError) as e:
             memory.let_go(e)
-            with suppress(RuntimeError):  # a card that has failed cannot free either
+            with suppress(RuntimeError):  # a card that has failed cannot do this either
+                cp.cuda.get_current_stream().synchronize()  # it may still be reading an argument
                 pool.free_all_blocks()
             if isinstance(e, cp.cuda.memory.OutOfMemoryError):
                 raise memory.MemoryShort(f"cuda: the card ran out of memory: {e}", card=True) from None
@@ -96,7 +114,7 @@ class CudaBackend(Backend):
             raise BackendError(f"cuda: {str(e)[:2000]}") from None
 
     def _run(self, cp, p: Program, fns, inputs) -> tuple[list[np.ndarray], int]:
-        stream = cp.cuda.get_current_stream()
+        stream, rt = cp.cuda.get_current_stream(), cp.cuda.runtime
         ran = queued = first = 0
         turns = None
         flush, mark = (8 if p.long else FLUSH), time.perf_counter()
@@ -109,12 +127,14 @@ class CudaBackend(Backend):
                 t = int(data[0])
                 if turns is None or not 0 <= t - first < TURNS:
                     first = t - t % TURNS
-                    turns = cp.array(np.arange(first, first + TURNS, dtype=np.int32), blocking=True)
+                    turns = self._put(cp, stream, np.arange(first, first + TURNS, dtype=np.int32))
                 return turns[t - first:t - first + 1]
-            return cp.array(np.ascontiguousarray(data, b.dtype.storage).reshape(-1), blocking=True)
+            if b.input is not None:
+                return self._send(cp, stream, inputs, b.input, b.dtype.storage)
+            return self._put(cp, stream, np.ascontiguousarray(data, b.dtype.storage).reshape(-1))
 
         def call(k, reads, *outs):
-            fns[k.name]((-(-k.size // BLOCK),), (BLOCK,), (*reads, *outs))
+            fns[k.name]((-(-(k.threads or k.size) // BLOCK),), (BLOCK,), (*reads, *outs))
             return outs[0]
 
         def after(k, env):
@@ -128,7 +148,36 @@ class CudaBackend(Backend):
                 mark = time.perf_counter()
 
         outs = run_program(p, inputs, alloc, call, after)
-        return [cp.asnumpy(o).reshape(s) for o, (_, s) in zip(outs, p.outputs)], ran
+        answers = [hostmem.new(s, o.dtype) for o, (_, s) in zip(outs, p.outputs)]
+        for a, o in zip(answers, outs):
+            _copy(rt, stream, a.ctypes.data, o.data.ptr, a.nbytes, rt.memcpyDeviceToHost)
+        return answers, ran
+
+    @staticmethod
+    def _put(cp, stream, a: np.ndarray):
+        to, rt = cp.empty(a.size, a.dtype), cp.cuda.runtime
+        _copy(rt, stream, to.data.ptr, a.ctypes.data, a.nbytes, rt.memcpyHostToDevice)
+        return to
+
+    @classmethod
+    def _send(cls, cp, stream, inputs, i: int, dtype):
+        """Argument `i` on the card. A large one that is lent is copied on the way: a piece travels while the next
+        is copied. The caller waits for the stream before it lets go of `inputs`."""
+        a = own = np.ascontiguousarray(inputs[i], dtype).reshape(-1)
+        if a.nbytes < hostmem.LEAST:
+            return cls._put(cp, stream, a)
+        to, step, rt = cp.empty(a.size, dtype), a.size, cp.cuda.runtime
+        if lent := i in getattr(inputs, "lent", ()):
+            own, step = hostmem.new(a.shape, dtype), PIECE // a.itemsize
+        for k in range(0, a.size, step):
+            part = own[k:k + step]
+            if lent:
+                np.copyto(part, a[k:k + step])
+            rt.memcpyAsync(to.data.ptr + k * a.itemsize, part.ctypes.data, part.nbytes, rt.memcpyHostToDevice, stream.ptr)
+        if lent:
+            inputs[i] = own.reshape(inputs[i].shape)
+            inputs.lent.discard(i)
+        return to
 
     def execute(self, art: Artifact, inputs) -> RawResult:
         cp = self._load()

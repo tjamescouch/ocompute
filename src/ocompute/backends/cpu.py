@@ -59,12 +59,17 @@ def run_program(p: Program, inputs, alloc, call, after=None) -> list:
         walk(p.steps)
         return [env[b] for b, _ in p.outputs]
     finally:
-        env.clear()  # `walk` holds itself, and so would hold every buffer until Python next looked for cycles
+        env.clear()
+        walk = None  # it holds itself, and with it all that it can see, until Python next looks for cycles
 
 
 def _unfreed(g: Graph) -> int:
     """What the interpreter holds: it frees nothing before the end of a graph or of a turn of its loop."""
     return g.bytes + max((_unfreed(n.body) for n in g.nodes if n.body is not None), default=0)
+
+
+def _constants(g: Graph) -> list[np.ndarray]:
+    return [x for n in g.nodes for x in ([n.data] if n.data is not None else _constants(n.body) if n.body is not None else [])]
 
 
 class _Library:
@@ -160,7 +165,9 @@ class CpuBackend(Backend):
         t0 = time.perf_counter()
         if kind == "numpy":
             with memory.admit(_unfreed(rest[0])):
-                outs = evaluate(rest[0], inputs)
+                outs, fixed = evaluate(rest[0], inputs), _constants(rest[0])
+                # An answer is the caller's to write to, and the graph runs again.
+                outs = [o.copy() if any(np.may_share_memory(o, c) for c in fixed) else o for o in outs]
             prec = rest[0].precision
         else:
             p, fn, packed, wide = rest

@@ -49,10 +49,9 @@ class Record:
     notes: tuple[str, ...] = ()
 
     @staticmethod
-    def new(**k) -> "Record":
-        k["notes"] = tuple(scrub(str(n)) for n in k.get("notes", ()))
-        k["counters"] = tuple(sorted(dict(k.get("counters", ())).items()))
-        return Record(id=f"{os.getpid():x}-{next(_ids)}", parents=tuple(k.pop("parents", ())), **k)
+    def new(parents=(), counters=(), notes=(), **k) -> "Record":
+        return Record(id=f"{os.getpid():x}-{next(_ids)}", parents=tuple(parents), counters=tuple(sorted(dict(counters).items())),
+                      notes=tuple([scrub(str(n)) for n in notes]), **k)
 
 
 @dataclass(frozen=True)

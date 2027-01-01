@@ -64,10 +64,10 @@ Kernel times once compiled, including copies to and from the GPU. CPU and Metal 
 
 | | CPU | Metal | CUDA |
 |---|---|---|---|
-| matrix product over GF(2³¹−1), 512² | 15 ms | 1.5 ms | 1.2 ms |
-| min-plus product, 512², `f32` | 12 ms | 0.7 ms | 1.4 ms |
+| matrix product over GF(2³¹−1), 512² | 15 ms | 1.5 ms | 0.7 ms |
+| min-plus product, 512², `f32` | 12 ms | 0.7 ms | 0.9 ms |
 | Game of Life, 2048², 64 steps, bit-packed | 11 ms | 2.0 ms | 1.0 ms |
-| sum of squares, 8M `f32` | 0.7 ms | 3.7 ms | 9.6 ms |
+| sum of squares, 8M `f32` | 0.7 ms | 3.7 ms | 6.5 ms |
 
 ## Install
 

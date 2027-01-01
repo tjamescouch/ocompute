@@ -12,14 +12,15 @@ from typing import Callable, Sequence
 
 import numpy as np
 
-from . import memory
+from . import hostmem, memory
 from .backends.base import Backend, BackendError
 from .interp import _ufunc2
 from .cluster import Cluster, tile_width
-from .ir import DType, Graph, IRError, ShardSpec, analyze_shards, dtype_of, infer_dtype, trace, wire_name
+from .ir import DType, Graph, IRError, ShardSpec, _copy, dtype_of, infer_dtype, trace, wire_name
 from .jit import Jit
 from .router import OffLanError, Placement, Policy, Router, RoutingError, parse_via, whole
 from .thermal import governor
+from .tracing import Traces
 from .witness import Evidence, Record, Witness, _union, scrub, tips
 
 
@@ -28,7 +29,7 @@ class Array:
 
     def __init__(self, value, dtype: DType):
         self.dtype = dtype
-        self.data = np.ascontiguousarray(dtype.encode(value)).reshape(np.shape(value))
+        self.data = np.ascontiguousarray(dtype.encode(value, hostmem.new)).reshape(np.shape(value))
 
     def __repr__(self):
         return f"array({self.dtype}, shape {self.data.shape})"
@@ -36,6 +37,13 @@ class Array:
 
 def array(value, dtype: "DType | str") -> Array:
     return Array(value, dtype_of(dtype) if isinstance(dtype, str) else dtype)
+
+
+def _own(inputs: list[np.ndarray]) -> None:
+    """Make private copies of what is still lent."""
+    for i in [*getattr(inputs, "lent", ())]:
+        inputs[i] = _copy(inputs[i], hostmem.new)
+        inputs.lent.discard(i)
 
 
 def _fold_partials(op: str, dtype: DType, partials: list[np.ndarray]) -> np.ndarray:
@@ -74,7 +82,6 @@ class Runtime:
         self._log: collections.deque[dict] = collections.deque(maxlen=50)  # the latest runs, for the dashboard
         self._runs = itertools.count(1)
         self.cluster = Cluster(self)
-        self._specs: collections.OrderedDict[tuple, ShardSpec | None] = collections.OrderedDict()
         for b in default_backends() if backends is None else backends:
             self.register(b)
 
@@ -98,6 +105,8 @@ class Runtime:
             try:
                 if short and b.local:
                     continue  # it would take the same memory
+                if not b.takes_lent:
+                    _own(inputs)
                 with memory.watch():
                     art, hit = self.jit.compile(g, b)
                     raw = b.execute_with(art, inputs, p)
@@ -180,14 +189,6 @@ class Runtime:
             return self._stage(pl, xs, p, ())
         return step
 
-    def _spec(self, g: Graph, axis: int | None) -> ShardSpec | None:
-        key = g.hash, axis
-        if key not in self._specs:
-            self._specs[key] = analyze_shards(g, axis=axis)
-            while len(self._specs) > 64:
-                self._specs.popitem(last=False)
-        return self._specs[key]
-
     def _dominant(self, g: Graph, p: Policy, targets: list[Backend]) -> Backend | None:
         """The one target that would do a short job sooner without help. Exact carriers only:
         reals are always tiled, so that their bits do not hang on who is here."""
@@ -206,7 +207,7 @@ class Runtime:
 
     def _run_cluster(self, g: Graph, inputs: list[np.ndarray], p: Policy, parents) -> tuple[list[np.ndarray], tuple[Record, ...]]:
         targets = self.router.cluster_targets(p)
-        spec = self._spec(g, p.opt("axis"))
+        spec = self.router.spec(g, p.opt("axis"))
         width = min(spec.extent, p.opt("tile") or tile_width(spec)) if spec else 0
         if spec is None or width == spec.extent:
             if spec is None and p.strict:
@@ -244,14 +245,15 @@ class Runtime:
     def run_encoded(self, g: Graph, inputs: list[np.ndarray], policy, parents=()) -> tuple[list[np.ndarray], tuple[Record, ...]]:
         """Arrays in storage form in and out."""
         p = parse_via(policy)
-        if p.cluster:
-            return self._run_cluster(g, inputs, p, parents)
-        plan = self.router.route(g, p)
-        if plan.shard_spec is not None:
-            return self._run_sharded(g, plan, inputs, p, parents)
-        if len(plan.placements) == 1 and not p.pipeline:
+        plan = None if p.cluster else self.router.route(g, p)
+        if plan is not None and plan.shard_spec is None and len(plan.placements) == 1 and not p.pipeline:
             outs, rec = self._stage(plan.placements[0], inputs, p, parents)
             return outs, (rec,)
+        _own(inputs)
+        if plan is None:
+            return self._run_cluster(g, inputs, p, parents)
+        if plan.shard_spec is not None:
+            return self._run_sharded(g, plan, inputs, p, parents)
         env = {f"in{i}": x for i, x in enumerate(inputs)}
         records: list[Record] = []
         for pl in plan.placements:
@@ -310,6 +312,8 @@ class Runtime:
         p = parse_via(policy)
         self._check_referee(p)
         outs, records = self.run_encoded(g, inputs, p, parents)
+        _own(inputs)
+        outs = [o.copy() if any(np.may_share_memory(o, x) for x in inputs) else o for o in outs]  # an answer is the caller's to write to
         vals = [o.dtype.decode(x) for x, o in zip(outs, g.outputs)]
         value = vals[0] if single else tuple(vals)
         own = tuple(Evidence("precision", "NOTE", {"note": n}, (r.id,)) for r in records for n in r.notes if n.startswith("f64 was"))
@@ -358,10 +362,12 @@ def omnijit(fn: Callable | None = None, *, via: "str | Policy" = "auto", rt: Run
     """
     if fn is None:
         return functools.partial(omnijit, via=via, rt=rt)
-    policy = parse_via(via)
+    return _jitted(fn, parse_via(via), rt, Traces(fn))
 
+
+def _jitted(fn: Callable, policy: Policy, rt: Runtime | None, traces: Traces):
     def prepare(args):
-        prov, evid, after, xs = (), (), (), []
+        prov, evid, after, xs, lent = (), (), (), [], []
         for a in args:
             if isinstance(a, Witness):
                 prov, evid = _union(prov, a.provenance), _union(evid, a.evidence)
@@ -369,21 +375,26 @@ def omnijit(fn: Callable | None = None, *, via: "str | Policy" = "auto", rt: Run
                 a = a.value
             if not isinstance(a, Array):
                 a = np.asarray(a)
-                a = Array(a, infer_dtype(a))
-            xs.append(a)
-        sig = tuple((x.dtype, x.data.shape) for x in xs)
-        # Traced on every call, in well under a millisecond: `fn` may read a
-        # variable that has changed. Kernels are cached by the graph's hash,
-        # which covers every constant, so an old one cannot answer for a new one.
-        return trace(fn, sig), [x.data for x in xs], tuple(dict.fromkeys(after)), (prov, evid)
+                d = infer_dtype(a)
+                if a.dtype == d.storage and hostmem.lends(a):
+                    lent.append(len(xs))
+                    xs.append((d, a))
+                    continue
+                a = Array(a, d)
+            xs.append((a.dtype, a.data))
+        return tuple([(d, x.shape) for d, x in xs]), hostmem.Inputs([x for _, x in xs], lent), tuple(dict.fromkeys(after)), (prov, evid)
 
     @functools.wraps(fn)
     def call(*args) -> Witness:
-        (g, single), xs, after, before = prepare(args)
+        sig, xs, after, before = prepare(args)
+        # `fn` may read a variable that has changed, so it is traced again unless `traces` can
+        # show otherwise. Kernels are cached by the graph's hash, which covers every constant,
+        # so an old one cannot answer for a new one.
+        g, single = traces(sig)
         return (rt or runtime()).run(g, xs, policy, single, after, before)
 
-    call.on = lambda v: omnijit(fn, via=v, rt=rt)
-    call.graph = lambda *args: prepare(args)[0][0]
+    call.on = lambda v: _jitted(fn, parse_via(v), rt, traces)
+    call.graph = lambda *args: trace(fn, prepare(args)[0])[0]
     call.policy = policy
     return call
 

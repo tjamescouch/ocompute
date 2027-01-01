@@ -45,6 +45,17 @@ def test_readings_are_of_this_machine(monkeypatch):
     assert memory.footprint(2**22 + 5) == 0  # no such process
 
 
+def test_the_quick_reading_agrees_with_the_full_one(monkeypatch):
+    held = []
+    for n in (0, 1, 1, 100, 1):
+        held.append(np.ones(n * MB, np.uint8))
+        assert abs(memory._at_rest() - memory.footprint()) < 4 * MB
+    held.clear()  # much is given back at once
+    assert abs(memory._at_rest() - memory.footprint()) < 4 * MB
+    monkeypatch.setattr(memory._system(), "last", (os.getpid() + 1, time.monotonic(), 0, 1 << 40), raising=False)  # as after a fork
+    assert abs(memory._at_rest() - memory.footprint()) < 4 * MB
+
+
 def test_telemetry_has_the_same_reading(monkeypatch):
     from ocompute.backends import base
 
