@@ -15,7 +15,6 @@ from __future__ import annotations
 import errno
 import http.server
 import json
-import socket
 import threading
 
 from .observe import SCHEMA, Feed
@@ -34,7 +33,7 @@ class ObserveServer:
         if not self.httpd:
             return ""
         bound = self.httpd.server_address
-        shown = socket.gethostname() if self.host in ("0.0.0.0", "::") else self.host
+        shown = self.host if self.host not in ("0.0.0.0", "::") else "127.0.0.1"
         return f"http://{shown}:{bound[1]}/"
 
     @property

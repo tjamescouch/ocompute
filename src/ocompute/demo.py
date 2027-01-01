@@ -202,17 +202,18 @@ def start_ui(observe: str, host: str, port: int) -> subprocess.Popen:
         [sys.executable, "-m", "ocompute_ui", "--observe", observe, "--host", host, "--port", str(port)],
         env=ui_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     deadline = time.monotonic() + 20
-    heard = b""
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
             raise RuntimeError(f"dashboard UI exited: {err[-400:]}")
-        line = proc.stderr.readline()
-        heard += line
-        if b"listening" in line:
-            return proc
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return proc
+        except OSError:
+            time.sleep(0.05)
     proc.kill()
-    raise RuntimeError(f"dashboard UI did not start: {heard.decode(errors='replace')[-400:]}")
+    err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+    raise RuntimeError(f"dashboard UI did not start: {err[-400:]}")
 
 
 def parse(argv=None):

@@ -8,7 +8,6 @@ import argparse
 import errno
 import http.server
 import pathlib
-import socket
 import sys
 import threading
 import urllib.error
@@ -41,7 +40,7 @@ class UiServer:
         if not self.httpd:
             return ""
         bound = self.httpd.server_address
-        shown = socket.gethostname() if self.host in ("0.0.0.0", "::") else self.host
+        shown = self.host if self.host not in ("0.0.0.0", "::") else "127.0.0.1"
         return f"http://{shown}:{bound[1]}/"
 
     def start(self) -> str:
@@ -139,7 +138,7 @@ def main(argv=None) -> int:
     print("dashboard:", url)
     print("dashboard (loopback):", f"http://127.0.0.1:{server.httpd.server_address[1]}/")
     print("observe:", a.observe)
-    print("listening", f"{a.host}:{server.httpd.server_address[1]}", file=sys.stderr, flush=True)
+    print("listening", f"127.0.0.1:{server.httpd.server_address[1]}", file=sys.stderr, flush=True)
     try:
         threading.Event().wait()
     except KeyboardInterrupt:

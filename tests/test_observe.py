@@ -224,7 +224,7 @@ def test_demo_dashboard_serves_the_same_page_over_observe():
     proc = subprocess.Popen(
         [sys.executable, "-m", "ocompute.demo", "--dashboard", "--simulate", "1", "--headless",
          "--jobs", "1", "--size", "64", "--no-ps5", "--no-ring", "--pause", "0",
-         "--port", str(ui_port), "--observe-port", str(observe_port)],
+         "--host", "127.0.0.1", "--port", str(ui_port), "--observe-port", str(observe_port)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         html = _wait_http(f"http://127.0.0.1:{ui_port}/", timeout=60, proc=proc)
@@ -283,7 +283,12 @@ def _wait_http(url, timeout=20, proc=None):
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
             last = e
             time.sleep(0.1)
-    raise AssertionError(f"{url} did not answer: {last}")
+    extra = ""
+    if proc is not None:
+        proc.kill()
+        out, err = proc.communicate(timeout=5)
+        extra = f" demo stdout={out!r} stderr={err!r}"
+    raise AssertionError(f"{url} did not answer: {last}.{extra}")
 
 
 def _wait_state(url, timeout=30):
