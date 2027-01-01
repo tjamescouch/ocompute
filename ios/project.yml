@@ -1,0 +1,50 @@
+name: OComputeNode
+options:
+  bundleIdPrefix: com.tjamescouch
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  xcodeVersion: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+packages:
+  OComputeProtocol:
+    path: ProtocolPackage
+targets:
+  OComputeNode:
+    type: application
+    platform: iOS
+    sources:
+      - path: OComputeNode
+    dependencies:
+      - package: OComputeProtocol
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tjamescouch.ocompute
+        PRODUCT_NAME: OComputeNode
+        INFOPLIST_FILE: OComputeNode/Info.plist
+        GENERATE_INFOPLIST_FILE: false
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: false
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: OComputeNode/Info.plist
+  OComputeNodeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: OComputeNodeTests
+    dependencies:
+      - target: OComputeNode
+      - package: OComputeProtocol
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tjamescouch.ocompute.tests
+        GENERATE_INFOPLIST_FILE: true
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OComputeNode.app/OComputeNode"
+        BUNDLE_LOADER: "$(TEST_HOST)"
