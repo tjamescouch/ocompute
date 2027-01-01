@@ -1,0 +1,53 @@
+name: mac-app
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unsigned-macos-app:
+    name: Unsigned macOS app
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned ocompute.app
+        run: |
+          set -x
+          xcodebuild -version
+          swift --version
+          chmod +x apps/mac/scripts/bundle.sh apps/mac/scripts/make-dmg.sh
+          CONFIGURATION=release apps/mac/scripts/bundle.sh "$GITHUB_WORKSPACE/dist"
+          test -x dist/ocompute.app/Contents/MacOS/ocompute
+          test -f dist/ocompute.app/Contents/Info.plist
+          test -f dist/ocompute.app/Contents/Resources/site/ocompute/macd.py
+          test -f dist/ocompute.app/Contents/Resources/Jobs/row-energy.ocjob
+          # Confirm this is a native Mach-O app, not a web wrapper.
+          file dist/ocompute.app/Contents/MacOS/ocompute
+          file dist/ocompute.app/Contents/MacOS/ocompute | grep -q "Mach-O"
+          plutil -lint dist/ocompute.app/Contents/Info.plist
+          if otool -L dist/ocompute.app/Contents/MacOS/ocompute | grep -qi webkit; then
+            echo "the Mac app must not link WebKit" >&2
+            otool -L dist/ocompute.app/Contents/MacOS/ocompute >&2
+            exit 1
+          fi
+          if find dist/ocompute.app \( -name "*.html" -o -name "*.js" \) | grep -q .; then
+            echo "the Mac app must not bundle a dashboard page" >&2
+            find dist/ocompute.app \( -name "*.html" -o -name "*.js" \) >&2
+            exit 1
+          fi
+      - name: Package zip and dmg
+        run: |
+          ditto -c -k --keepParent dist/ocompute.app dist/ocompute.app.zip
+          apps/mac/scripts/make-dmg.sh "$GITHUB_WORKSPACE/dist"
+          ls -lh dist/ocompute.app.zip dist/ocompute.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ocompute-mac-unsigned
+          path: |
+            dist/ocompute.app.zip
+            dist/ocompute.dmg
+          if-no-files-found: error

@@ -166,6 +166,7 @@ class Board:
         self.cond = threading.Condition()
         self.ready: collections.deque[tuple[int, int]] = collections.deque([(0, tiles)])
         self.out: list[Lease] = []
+        self.tiles = tiles
         self.left, self.lanes, self.max_lease, self.strict, self.blocky = tiles, lanes, max_lease, strict, blocky
         self.results: list[tuple[int, Parts]] = []
         self.error: str | None = None
@@ -305,6 +306,16 @@ class Cluster:
     def __init__(self, runtime):
         self.rt = runtime
         self.rates: collections.OrderedDict[tuple[str, str], dict[int, float]] = collections.OrderedDict()
+        self.live_board: Board | None = None
+        self.last_live: dict | None = None
+
+    def snapshot(self) -> dict | None:
+        """What the running cluster job is doing, or the last finished one. No values."""
+        board = self.live_board
+        if board is None:
+            return self.last_live
+        with board.cond:
+            return _board_snapshot(board, live=True)
 
     @staticmethod
     def width(spec: ShardSpec, policy) -> int:
@@ -352,6 +363,7 @@ class Cluster:
         moved = sum(a.nbytes for a, ax in zip(arrays, axes) if ax is not None) + sum(o.size * o.dtype.storage.itemsize for o in graph.outputs) * tiles
         lanes = [Lane(b, dict(self.rates.get((b.name, graph.hash), {})), heat=governor(b.host, None if b.host == "local" else b.heat)) for b in targets]
         board = Board(tiles, lanes, max(1, int(MAX_LEASE_BYTES / max(1, moved / tiles))), policy.strict, join, float(policy.opt("heat_wait", 600.0)))
+        self.live_board = board
         memo: dict[int, str] = {}
         guard = threading.Lock()
 
@@ -392,6 +404,9 @@ class Cluster:
             board.wait(threads)
         finally:
             board.stop()
+            with board.cond:
+                self.last_live = _board_snapshot(board, live=False)
+            self.live_board = None
         if board.too_hot:
             raise TooHotError(board.error)
         if board.error:
@@ -404,6 +419,37 @@ class Cluster:
                 self.rates.popitem(last=False)
             results = sorted(board.results, key=lambda r: r[0])
         return [[p for _, parts in results for p in parts[slot]] for slot in range(len(graph.outputs))], lanes
+
+
+def _board_snapshot(board: Board, live: bool) -> dict:
+    holding: dict[int, list] = {}
+    for lease in board.out:
+        holding.setdefault(id(lease.lane), []).append({"first": lease.first, "last": lease.last, "copy": lease.copy})
+    lanes = []
+    for lane in board.lanes:
+        held = holding.get(id(lane), [])
+        lanes.append({
+            "name": lane.target.name,
+            "state": lane.state,
+            "why": lane.why,
+            "leases": lane.leases,
+            "copies": lane.copies,
+            "busy_s": round(lane.busy_s, 4),
+            "hot": lane.hot,
+            "working": bool(held) and live,
+            "holding": held,
+            "tiles": sum(t.tiles for t in lane.tallies.values()),
+        })
+    done = board.tiles - board.left
+    return {
+        "live": live,
+        "tiles": board.tiles,
+        "left": board.left,
+        "done": done,
+        "progress": (done / board.tiles) if board.tiles else 0.0,
+        "error": board.error or "",
+        "lanes": lanes,
+    }
 
 
 __all__ = ["Cluster", "tile_width", "MAX_TILES"]

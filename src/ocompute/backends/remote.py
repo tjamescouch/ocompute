@@ -37,6 +37,7 @@ class _Pipe:
         self.answers: queue.Queue = queue.Queue()
         self.err = None
         self.over = None  # says whether the job behind the current request has ended
+        self._closing = threading.Lock()
 
     def open(self):
         if self.proc and self.proc.poll() is None:
@@ -101,23 +102,33 @@ class _Pipe:
         return got
 
     def said(self) -> str:
-        self.err.seek(0)
-        lines = self.err.read()[-4000:].decode(errors="replace").strip().splitlines()
+        err = self.err
+        if err is None or err.closed:
+            return ""
+        try:
+            err.seek(0)
+            lines = err.read()[-4000:].decode(errors="replace").strip().splitlines()
+        except (OSError, ValueError):
+            return ""
         return lines[-1][:300] if lines else ""
 
     def close(self):
-        p, self.proc = self.proc, None
-        if p:
-            p.kill()
-            p.wait()
-            for f in (p.stdin, p.stdout):
+        with self._closing:
+            p, self.proc = self.proc, None
+            err, self.err = self.err, None
+            if p:
+                p.kill()
+                p.wait()
+                for f in (p.stdin, p.stdout):
+                    try:
+                        f.close()
+                    except OSError:
+                        pass
+            if err:
                 try:
-                    f.close()
-                except OSError:
+                    err.close()
+                except (OSError, ValueError):
                     pass
-        if self.err:
-            self.err.close()
-            self.err = None
 
 
 class RemoteBackend(Backend):
