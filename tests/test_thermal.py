@@ -270,12 +270,36 @@ def test_compiled_code_pauses_when_it_gets_hot_part_way(quick, kind):
     np.testing.assert_array_equal(again, calm)
 
 
+class _FakeClock:
+    """A clock the thermal wait loop can advance without sleeping for real."""
+
+    def __init__(self, start=1_000.0):
+        self.now = start
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += max(float(seconds), 0.0)
+
+
 @pytest.mark.parametrize("kind", LONG)
 def test_compiled_code_that_stays_hot_gives_the_work_back(quick, monkeypatch, kind):
     monkeypatch.setattr(thermal, "PAUSE_S", 0.3)
-    with pytest.raises(BackendError, match="too hot") as e:
-        heats_up_part_way(quick, LONG[kind])
-    assert e.value.retryable
+    clock = _FakeClock()
+    monkeypatch.setattr(thermal.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(thermal.time, "sleep", clock.sleep)
+    quick.write_text("2")
+    thermal.reset()
+    assert thermal.level()[0] == 2  # the injected reading, not the runner's sensors
+    b, x = CpuBackend(), np.random.default_rng(0).normal(size=4096)
+    try:
+        art = b.compile(oc.trace(LONG[kind](2000), [(oc.f64, x.shape)])[0])
+        with pytest.raises(BackendError, match="too hot") as e:
+            b.execute(art, [x])
+        assert e.value.retryable
+    finally:
+        b.close()
 
 
 def test_a_machine_that_stays_hot_gives_the_work_back(quick, monkeypatch):
