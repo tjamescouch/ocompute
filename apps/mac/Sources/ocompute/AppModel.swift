@@ -77,7 +77,7 @@ final class AppModel: ObservableObject {
         result = nil
         do {
             let data = try Data(contentsOf: url)
-            try submit(data: data, title: url.deletingPathExtension().lastPathComponent)
+            submit(data: data, title: url.deletingPathExtension().lastPathComponent)
         } catch {
             lastError = error.localizedDescription
         }

@@ -28,8 +28,14 @@ jobs:
           file dist/ocompute.app/Contents/MacOS/ocompute
           file dist/ocompute.app/Contents/MacOS/ocompute | grep -q "Mach-O"
           plutil -lint dist/ocompute.app/Contents/Info.plist
-          if find dist/ocompute.app \( -name "*.html" -o -name "*.js" -o -name "WKWebView*" \) | grep -q .; then
-            echo "the Mac app must not bundle a web view or dashboard page" >&2
+          if otool -L dist/ocompute.app/Contents/MacOS/ocompute | grep -qi webkit; then
+            echo "the Mac app must not link WebKit" >&2
+            otool -L dist/ocompute.app/Contents/MacOS/ocompute >&2
+            exit 1
+          fi
+          if find dist/ocompute.app \( -name "*.html" -o -name "*.js" \) | grep -q .; then
+            echo "the Mac app must not bundle a dashboard page" >&2
+            find dist/ocompute.app \( -name "*.html" -o -name "*.js" \) >&2
             exit 1
           fi
       - name: Package zip and dmg
