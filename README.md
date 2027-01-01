@@ -180,6 +180,30 @@ and the like are refused.
 
 **FPGA.** See [boards/icesugar-pro](boards/icesugar-pro/README.md).
 
+## Mac app
+
+A native SwiftUI app lives in [`apps/mac`](apps/mac). It is the product window, not a browser and not a wrapper around a dashboard. Drop an ocompute job file (`.ocjob` or `.json` with a `program` and `inputs`) and the app hands it to `ocompute.jobs.Jobs`, which runs it with `via cluster`.
+
+```sh
+pip install -e .
+# from a clone, or after installing the package:
+python3 -m ocompute.macd          # optional: the app starts this itself
+open dist/ocompute.app            # after apps/mac/scripts/bundle.sh
+```
+
+To build the unsigned app on a Mac with Xcode:
+
+```sh
+apps/mac/scripts/bundle.sh dist
+open dist/ocompute.app
+```
+
+The first launch needs Python 3 with `ocompute` and numpy. The app looks for Homebrew and system `python3`, or `OCOMPUTE_PYTHON`. Sample jobs are in the Compute menu.
+
+**What is real.** The drop target, job queue, cluster scheduler, Witness check, this Mac's CPU/Metal/CUDA probes, load and heat, and live tile counts from the running cluster board. LAN machines appear only when they are already in Command Center's registry (`~/.config/command-center/nodes.json`) and answer over SSH.
+
+**What is not in this first version.** There is no Bonjour browser on `main`, so other Macs are not discovered by sitting on the same Wi-Fi. The iPhone, PS5, and browser ring are not started. The app does not invent placeholder devices. If only this Mac is available, the window says so and the job still runs here. GitHub Actions builds an unsigned `.app`, zips it, and wraps a `.dmg`; Gatekeeper will ask you to confirm an unsigned build.
+
 ## Test
 
 ```sh

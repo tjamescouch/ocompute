@@ -1,0 +1,9 @@
+{
+  "program": "iterate(lambda t, x, y, n: (where(x * x + y * y < 4.0, x * x - y * y + re, x), where(x * x + y * y < 4.0, 2.0 * x * y + im, y), n + cast(x * x + y * y < 4.0, 'i32')), (re, im, cast(im, 'i32')), 96)",
+  "inputs": {
+    "re": {"dtype": "f32", "shape": [320, 320], "random": {"seed": 0, "low": -2.2, "high": 0.8}},
+    "im": {"dtype": "f32", "shape": [320, 320], "random": {"seed": 1, "low": -1.5, "high": 1.5}}
+  },
+  "verify": true,
+  "fresh": true
+}

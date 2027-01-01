@@ -1,0 +1,8 @@
+{
+  "program": "iterate(lambda t, s: s * 0.5 + a, a, 80)",
+  "inputs": {
+    "a": {"dtype": "f32", "shape": [640, 640], "random": 2}
+  },
+  "verify": true,
+  "fresh": true
+}
