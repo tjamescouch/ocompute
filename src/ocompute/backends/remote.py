@@ -20,6 +20,7 @@ import time
 from .. import memory, wire
 from ..cluster import Tally, cut
 from ..ir import Graph
+from ..token import hello_head, load_token
 from .base import PROTOCOL, Artifact, Backend, BackendError, RawResult, Telemetry
 
 
@@ -101,8 +102,9 @@ class _Pipe:
 class _SockPipe:
     """A worker listening on a LAN address. Same ask/close contract as `_Pipe`."""
 
-    def __init__(self, host: str, port: int):
+    def __init__(self, host: str, port: int, token: str | None = None):
         self.host, self.port = host, int(port)
+        self.token = token
         self.command = [f"{host}:{port}"]
         self.has: set[str] = set()
         self.sock: socket.socket | None = None
@@ -121,6 +123,16 @@ class _SockPipe:
             raise BackendError(f"could not reach {self.host}:{self.port}: {e.strerror}", retryable=True) from None
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock, self.fin, self.fout = sock, sock.makefile("rb"), sock.makefile("wb")
+        if self.token:
+            try:
+                wire.write(self.fout, hello_head(self.token))
+                got = wire.read(self.fin)
+            except (OSError, ValueError) as e:
+                self.close()
+                raise BackendError(f"{self.host}:{self.port} did not finish the fleet handshake: {e}", retryable=True) from None
+            if got is None or not got[0].get("ok"):
+                self.close()
+                raise BackendError(f"{self.host}:{self.port} refused the fleet token")
         self.answers, self.has = queue.Queue(), set()
         self.proc = _SockProc(sock)
         threading.Thread(target=self._listen, args=(self.fin, self.answers), daemon=True).start()
@@ -399,13 +411,13 @@ def parse_node(text: str) -> tuple[str, int]:
 class TcpBackend(RemoteBackend):
     """A worker that listens, as `python3 -m ocompute.worker --listen host:port`."""
 
-    def __init__(self, name: str, host: str, port: int, timeout: float = 600.0, target: str | None = None):
+    def __init__(self, name: str, host: str, port: int, timeout: float = 600.0, target: str | None = None, token: str | None = None):
         Backend.__init__(self)
         self.name = self.label = self.host = name
         self._heat: tuple[int | None, str] = (None, "not heard from yet")
         self._heard = float("-inf")
         self._asking = False
-        self.pipe, self.timeout, self.target = _SockPipe(host, port), timeout, target
+        self.pipe, self.timeout, self.target = _SockPipe(host, port, token if token is not None else load_token()), timeout, target
         self._seen: tuple[float, Telemetry] | None = None
         self.address = (host, int(port))
 

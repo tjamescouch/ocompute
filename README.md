@@ -146,7 +146,21 @@ the same to the last bit whichever machines of one kind took part. [examples/clu
 On an M3 Ultra, 4 one-core workers drew a Mandelbrot set 2.7 times as fast as one, and 16 did it 5.3 times as fast (998 ms to 190 ms). Programs whose
 parts must exchange data as they go run whole, on one machine.
 
-**Fleet dashboard.** `python3 -m ocompute.demo --dashboard` runs a live Mandelbrot over this machine's CPU and Metal, serves a dashboard, and takes more machines as `--nodes host:port,...`. On each other machine, `python3 -m ocompute.worker --listen 0.0.0.0:7420`. `--simulate 3` starts local TCP workers when no other machine is at hand.
+**Fleet dashboard.** `python3 -m ocompute.demo --dashboard` runs a live Mandelbrot over this machine's CPU and Metal, serves a dashboard, and takes more machines as `--nodes host:port,...`. `--discover` finds listening workers on the LAN and adds or drops them while it runs. `--simulate 3` starts local TCP workers when no other machine is at hand.
+
+**Add a device: run one command once.** On that machine:
+
+```sh
+python3 -m ocompute.node install
+```
+
+That writes a login service (a LaunchAgent on macOS, a systemd `--user` unit on Linux) which starts `python3 -m ocompute.worker --listen 0.0.0.0:7420`, keeps it up, and advertises `_ocompute._tcp`. `uninstall` and `status` reverse or report the same service. The first install also writes a fleet token at `~/.config/ocompute/fleet.token` (mode 600). Copy that file to the coordinator once; a worker that has a token refuses a connection without it. Tokenless `--nodes` still works when no token file is present. Then, on the coordinator:
+
+```sh
+python3 -m ocompute.demo --dashboard --discover
+```
+
+Discovery uses the optional `zeroconf` extra (`pip install 'ocompute[discover]'`); on macOS, `dns-sd` is enough if that extra is missing.
 
 **LAN.** `for n in oc.lan_nodes(): oc.runtime().register(n)` adds each machine in Command Center's registry
 as `lan-<name>`, over SSH with its pinned host keys, and `cluster` then uses it. `ocompute` must be installed there, at this version.
