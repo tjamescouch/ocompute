@@ -14,12 +14,13 @@ import sys
 import time
 from dataclasses import asdict
 
-from . import memory, thermal, wire
+from . import discovery, memory, thermal, wire
 from .backends.base import PROTOCOL, BackendError, host_telemetry
 from .cluster import digest, run_tiles
 from .ir import Graph, IRError
 from .router import Policy, RoutingError
 from .runtime import Runtime
+from .token import HELLO, hello_ok, hello_reply, load_token
 
 HEAT_WAIT_S = 30.0  # a hot worker hands work back rather than hold its caller
 PAUSE_S = 120.0  # and so does one that overheats part way: well inside the caller's deadline
@@ -113,7 +114,7 @@ def _tiles(head: dict, arrays: list, rt: Runtime, store: Store) -> tuple[dict, l
     return {"ok": True, "parts": [[at for at, _ in slot] for slot in parts], "tallies": {h: asdict(t) for h, t in tallies.items()}}, [x for slot in parts for _, x in slot]
 
 
-def serve(fin, fout, rt: Runtime) -> None:
+def serve(fin, fout, rt: Runtime, expected: str | None = None) -> None:
     store = Store(min(STORE_BYTES, memory.limit() // 4))
 
     def reply(head: dict, arrays=()):
@@ -123,6 +124,12 @@ def serve(fin, fout, rt: Runtime) -> None:
     while (msg := wire.read(fin)) is not None:
         head, arrays = msg
         try:
+            if head.get("op") == HELLO:
+                ok = hello_ok(head, expected)
+                wire.write(fout, hello_reply(ok))
+                if not ok:
+                    return
+                continue
             if head.get("op") == "probe":
                 up = [n for n, b in rt.router.backends.items() if n != "oracle" and b.probe().available]
                 reply({"ok": True, "targets": up, **host_telemetry()})
@@ -152,6 +159,16 @@ def _lan_client(ip: str) -> bool:
     return ip in ("127.0.0.1", "::1") or is_lan(ip)
 
 
+def _accept_hello(fin, fout, expected: str) -> bool:
+    """A tokened listener wants hello before any work."""
+    msg = wire.read(fin)
+    if msg is None:
+        return False
+    ok = hello_ok(msg[0], expected)
+    wire.write(fout, hello_reply(ok))
+    return ok
+
+
 def listen(bind: str) -> None:
     """Serve the worker protocol on TCP. Only this machine and the LAN may connect."""
     import socket
@@ -159,6 +176,7 @@ def listen(bind: str) -> None:
     host, _, port_s = bind.rpartition(":")
     host, port = (host or "0.0.0.0").strip("[]"), int(port_s)
     thermal.PAUSE_S = min(thermal.PAUSE_S, PAUSE_S)
+    expected = load_token()
     rt = _local_runtime()
     sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -166,6 +184,9 @@ def listen(bind: str) -> None:
     sock.listen(8)
     bound = sock.getsockname()
     print(f"listening {bound[0]}:{bound[1]}", file=sys.stderr, flush=True)
+    advert = discovery.advertise(bound[1])
+    if getattr(advert, "why", ""):
+        print(f"not advertising: {advert.why}", file=sys.stderr, flush=True)
     try:
         while True:
             conn, addr = sock.accept()
@@ -174,7 +195,10 @@ def listen(bind: str) -> None:
                 continue
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
-                serve(conn.makefile("rb"), conn.makefile("wb"), rt)
+                fin, fout = conn.makefile("rb"), conn.makefile("wb")
+                if expected is not None and not _accept_hello(fin, fout, expected):
+                    continue
+                serve(fin, fout, rt, expected)
             except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
                 pass
             finally:
@@ -182,6 +206,7 @@ def listen(bind: str) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        advert.close()
         sock.close()
         rt.close()
 

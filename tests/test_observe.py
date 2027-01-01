@@ -159,7 +159,7 @@ def test_fleet_serves_the_page_and_state():
 
 def test_demo_help():
     r = subprocess.run([sys.executable, "-m", "ocompute.demo", "--help"], capture_output=True, text=True)
-    assert r.returncode == 0 and "--dashboard" in r.stdout and "--nodes" in r.stdout
+    assert r.returncode == 0 and "--dashboard" in r.stdout and "--nodes" in r.stdout and "--discover" in r.stdout
 
 
 def _free():

@@ -1,11 +1,13 @@
 """Live fleet demo: real cluster tiles on every reachable node, with a dashboard.
 
     python -m ocompute.demo --dashboard
+    python -m ocompute.demo --dashboard --discover
     python -m ocompute.demo --dashboard --nodes 10.0.0.10:7420,10.0.0.11:7420
     python -m ocompute.worker --listen 0.0.0.0:7420     # on each other machine
 
 The coordinator always includes this machine's CPU, and Metal when it is there.
 `--simulate N` starts N local TCP workers, for a machine with no LAN peers.
+`--discover` browses `_ocompute._tcp` and adds or removes nodes live, beside any `--nodes`.
 """
 from __future__ import annotations
 
@@ -21,16 +23,18 @@ import numpy as np
 
 import ocompute as oc
 
-from . import observe
+from . import discovery, observe
 from .backends.cpu import CpuBackend
 from .backends.cuda import CudaBackend
 from .backends.metal import MetalBackend
 from .backends.oracle import OracleBackend
 from .backends.remote import TcpBackend, parse_node
+from .discovery import Found, Watch, skip_self
 from .fleet import FleetServer
 from .observe import Feed, backend_kind
 from .ps5_node import IRStage, PS5CoordinatorServer, expected_shard_result
 from .runtime import Runtime
+from .token import load_token
 
 
 @oc.omnijit
@@ -157,12 +161,13 @@ def watch_ring(feed: Feed, ring, stop: threading.Event) -> None:
         stop.wait(1.0)
 
 
-def run_jobs(rt: Runtime, feed: Feed, names: list[str], size: int, jobs: int, pause: float, stop: threading.Event) -> None:
-    f = oc.omnijit(mandelbrot.__wrapped__, via=cluster_via(names), rt=rt)
+def run_jobs(rt: Runtime, feed: Feed, names, size: int, jobs: int, pause: float, stop: threading.Event) -> None:
     re, im = grid_inputs(size)
     n = 0
     while not stop.is_set() and (jobs <= 0 or n < jobs):
         n += 1
+        live = names() if callable(names) else names
+        f = oc.omnijit(mandelbrot.__wrapped__, via=cluster_via(live), rt=rt)
         try:
             w = f(re, im)
             checked = w.verify()
@@ -183,6 +188,7 @@ def parse(argv=None):
     ap = argparse.ArgumentParser(prog="python -m ocompute.demo", description=__doc__.split("\n")[0])
     ap.add_argument("--dashboard", action="store_true", help="serve the fleet dashboard")
     ap.add_argument("--nodes", default="", help="comma-separated host:port workers")
+    ap.add_argument("--discover", action="store_true", help="browse _ocompute._tcp and add or remove nodes live")
     ap.add_argument("--simulate", type=int, default=0, help="start this many local TCP workers")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=7421)
@@ -211,7 +217,14 @@ def main(argv=None) -> int:
     for b in remotes:
         rt.register(b)
     observe.attach(rt.cluster, feed)
-    names = [b.name for b in backends + remotes]
+    known = {b.address: b for b in remotes}
+    pinned = set(known)  # --nodes and --simulate stay even if discovery loses them
+    lock = threading.Lock()
+
+    def live_names():
+        with lock:
+            return [b.name for b in backends] + [b.name for b in known.values()]
+
     announce(feed, backends + remotes)
 
     server = FleetServer(feed, a.host, a.port) if a.dashboard else None
@@ -232,6 +245,45 @@ def main(argv=None) -> int:
 
     stop = threading.Event()
     threads = []
+    watcher = None
+    if a.discover:
+        token = load_token()
+        if token is None:
+            print("no fleet token at ~/.config/ocompute/fleet.token; discovered workers that require one will refuse",
+                  file=sys.stderr)
+
+        def add_found(node: Found):
+            if skip_self(node):
+                return
+            addr = (node.host, node.port)
+            with lock:
+                if addr in known:
+                    return
+                b = TcpBackend(f"node-{node.host}:{node.port}", node.host, node.port, token=token)
+                known[addr] = b
+            rt.register(b)
+            announce(feed, [b])
+            print(f"discovered {b.name}", flush=True)
+
+        def drop_found(node: Found):
+            addr = (node.host, node.port)
+            if addr in pinned:
+                return
+            with lock:
+                b = known.pop(addr, None)
+            if b is None:
+                return
+            rt.router.backends.pop(b.name, None)
+            b.close()
+            feed.emit(observe.event("lost", node=b.name, backend="remote", status="lost", why="left the LAN"))
+            print(f"lost {b.name}", flush=True)
+
+        try:
+            watcher = Watch(discovery.browser(), add_found, drop_found)
+            watcher.start()
+        except Exception as e:
+            print(f"discovery not started: {e}", file=sys.stderr)
+            watcher = None
     if ps5:
         threads.append(threading.Thread(target=watch_ps5, args=(feed, ps5, stop), daemon=True))
     if ring:
@@ -240,7 +292,7 @@ def main(argv=None) -> int:
         t.start()
 
     print("ocompute fleet demo")
-    print("cluster targets:", ", ".join(names))
+    print("cluster targets:", ", ".join(live_names()))
     if url:
         print("dashboard:", url)
         print("dashboard (loopback):", f"http://127.0.0.1:{server.httpd.server_address[1]}/")
@@ -248,10 +300,13 @@ def main(argv=None) -> int:
         print("PS5 / browser worker:", ps5_url)
     if ring_url:
         print("browser ring:", ring_url)
-    print("on another machine: python3 -m ocompute.worker --listen 0.0.0.0:7420")
-    print("then add --nodes that-host:7420")
+    if a.discover:
+        print("discovering _ocompute._tcp workers on the LAN")
+    else:
+        print("on another machine: python3 -m ocompute.node install")
+        print("or, by hand: python3 -m ocompute.worker --listen 0.0.0.0:7420  then --nodes that-host:7420")
 
-    worker = threading.Thread(target=run_jobs, args=(rt, feed, names, a.size, a.jobs, a.pause, stop), daemon=True)
+    worker = threading.Thread(target=run_jobs, args=(rt, feed, live_names, a.size, a.jobs, a.pause, stop), daemon=True)
     worker.start()
     try:
         if a.jobs > 0:
@@ -280,6 +335,8 @@ def main(argv=None) -> int:
                 ring.close()
             except Exception:
                 pass
+        if watcher:
+            watcher.stop()
         rt.close()
         for p in sims:
             p.kill()
