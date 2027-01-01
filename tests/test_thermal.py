@@ -235,39 +235,43 @@ def test_a_long_loop_pauses_and_goes_on_to_the_same_answer(quick):
     b.close()
 
 
-def heats_up_part_way(quick, body, cool_after=None):
-    """Runs `body(steps)` calm, then again with the heat rising once it is under way."""
-    b, x = CpuBackend(), np.random.default_rng(0).normal(size=4096)
-    steps, took = 50_000, 0.0
-    while took < 0.3:  # long enough on this machine to be interrupted
-        steps *= 2
-        art = b.compile(oc.trace(body(steps), [(oc.f64, x.shape)])[0])
-        t = time.monotonic()
-        calm = b.execute(art, [x]).outputs[0]
-        took = time.monotonic() - t
-    timers = [threading.Timer(0.05, quick.write_text, ["2"])]
-    if cool_after:
-        timers.append(threading.Timer(0.05 + cool_after, quick.write_text, ["0"]))
-    for s in timers:
-        s.start()
-    t = time.monotonic()
-    try:
-        return calm, b.execute(art, [x]).outputs[0], time.monotonic() - t
-    finally:
-        for s in timers:
-            s.join()
-        b.close()
-
-
 LONG = {"every thread meets each turn": loop,
         "blocks take all their turns alone": lambda steps: lambda x: oc.iterate(lambda t, s: s * 0.999999 + x, x, steps)}
 
 
 @pytest.mark.parametrize("kind", LONG)
-def test_compiled_code_pauses_when_it_gets_hot_part_way(quick, kind):
-    calm, again, paused = heats_up_part_way(quick, LONG[kind], cool_after=2.0)
-    assert paused > 1.9  # it did not finish while hot
-    np.testing.assert_array_equal(again, calm)
+def test_compiled_code_pauses_when_it_gets_hot_part_way(quick, monkeypatch, kind):
+    b, x = CpuBackend(), np.random.default_rng(0).normal(size=4096)
+    try:
+        art = b.compile(oc.trace(LONG[kind](2000), [(oc.f64, x.shape)])[0])
+        calm = b.execute(art, [x]).outputs[0]
+
+        clock = _FakeClock()
+        heat = {"n": 2}
+        hot_at = clock.now
+
+        def reading():
+            return heat["n"], "test"
+
+        def sleep(seconds):
+            clock.sleep(seconds)
+            if heat["n"] == 2 and clock.now - hot_at >= 2.0:
+                heat["n"] = 0
+
+        monkeypatch.setattr(thermal, "level", reading)
+        monkeypatch.setattr(thermal, "peek", reading)
+        monkeypatch.setattr(thermal.time, "monotonic", clock.monotonic)
+        monkeypatch.setattr(thermal.time, "sleep", sleep)
+        thermal.reset()
+        thermal.governor("local", reading)
+
+        t0 = clock.now
+        again = b.execute(art, [x]).outputs[0]
+        paused = clock.now - t0
+        assert paused > 1.9  # it did not finish while hot
+        np.testing.assert_array_equal(again, calm)
+    finally:
+        b.close()
 
 
 class _FakeClock:
