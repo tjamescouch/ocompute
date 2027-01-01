@@ -56,7 +56,7 @@ def test_a_flipped_configuration_bit_is_disproved_and_seen():
     np.testing.assert_array_equal(b.execute(art, x).outputs[0], want)
     f = prog.frames[-1]
     prog.frames[-1] = (type(f)(*[v ^ 1 if i == 0 else v for i, v in enumerate(f)]) if hasattr(f, "_fields") else tuple(v ^ 1 if i == 0 else v for i, v in enumerate(f)))
-    with pytest.raises(BackendError, match="NOT the graph"):
+    with pytest.raises(BackendError, match="NOT the gates"):
         b.prove(art)
 
 

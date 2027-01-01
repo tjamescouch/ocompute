@@ -275,8 +275,10 @@ class FpgaBackend(Backend):
     # -- evidence
 
     def prove(self, art: Artifact, timeout: float = 60.0) -> str:
-        """Prove the scheduled overlay program equal to the graph's gates for
-        every input. Returns "proved", or why it was not attempted or decided."""
+        """Prove that scheduling lost nothing: the overlay program equals the gates
+        it was made from, for every input. Whether those gates are the graph, and
+        whether `overlay.v` runs the program as written, is tested, not proved.
+        Returns "proved", or why it was not attempted or decided."""
         if art.payload[0] != "overlay":
             return "not a Tier 1 artifact"
         prog, circuit = art.payload[2], art.payload[4]
@@ -296,7 +298,7 @@ class FpgaBackend(Backend):
             except subprocess.TimeoutExpired:
                 return f"not decided in {timeout:g} s"
         if r.returncode:
-            raise BackendError(f"fpga: the overlay program is NOT the graph: {(r.stderr or r.stdout)[-500:]}")
+            raise BackendError(f"fpga: the overlay program is NOT the gates it was made from: {(r.stderr or r.stdout)[-500:]}")
         return "proved"
 
     def close(self):
