@@ -28,6 +28,8 @@ import threading
 import time
 from typing import Any
 
+from .streak import ComputeStreak, StreakConfig, default_streak_path
+
 
 MICRO_PER_CREDIT = 1_000_000  # 1 credit == 1,000,000 micro-credits (exact int math)
 
@@ -131,7 +133,15 @@ class ComputeShareExchange:
 
     PLATFORM_ACCOUNT = "thoughtscape_treasury"
 
-    def __init__(self, fee_bps: int = 1000, lease_ttl_sec: float = 30.0) -> None:
+    def __init__(
+        self,
+        fee_bps: int = 1000,
+        lease_ttl_sec: float = 30.0,
+        streak: ComputeStreak | bool | None = True,
+        streak_config: StreakConfig | None = None,
+        streak_path: str | None = None,
+        streak_persist: bool = False,
+    ) -> None:
         if not (0 <= fee_bps <= 5000):
             raise ValueError("fee_bps must be in [0, 5000]")
         self.fee_bps = fee_bps
@@ -144,6 +154,16 @@ class ComputeShareExchange:
         self.shards: dict[str, MarketShard] = {}
         self.alerts: list[dict[str, Any]] = []
         self._alert_callbacks: list[Any] = []
+        if streak is False or streak is None:
+            self.streak: ComputeStreak | None = None
+        elif streak is True:
+            self.streak = ComputeStreak(
+                config=streak_config,
+                path=streak_path,
+                persist=streak_persist or streak_path is not None,
+            )
+        else:
+            self.streak = streak
 
     # ------------------------------------------------------------------
     # Double-Entry Ledger & Invariant Audit
@@ -355,13 +375,13 @@ class ComputeShareExchange:
                 b = shard.data["B"]
                 if not isinstance(result, list) or not freivalds_verify_matmul(a, b, result, trials=3):
                     return self._slash_host_unlocked(host, shard, "freivalds_witness_failed")
-                return self._settle_single_unlocked(job, shard, host, result)
+                return self._settle_single_unlocked(job, shard, host, result, ts)
 
             if shard.verification == "exact":
                 expected = _eval_gf_p_mac(shard.params, shard.data)
                 if int(result) != expected:
                     return self._slash_host_unlocked(host, shard, "exact_witness_failed")
-                return self._settle_single_unlocked(job, shard, host, result)
+                return self._settle_single_unlocked(job, shard, host, result, ts)
 
             # 3) Cross-vendor heterogeneous quorum (e.g. Apple Metal + NVIDIA CUDA)
             if host.vendor in shard.quorum_votes:
@@ -381,7 +401,7 @@ class ComputeShareExchange:
 
             h1 = self.hosts[votes[0][0]]
             h2 = self.hosts[votes[1][0]]
-            return self._settle_quorum_unlocked(job, shard, h1, h2, result)
+            return self._settle_quorum_unlocked(job, shard, h1, h2, result, ts)
 
     def _slash_host_unlocked(self, host: HostNode, shard: MarketShard, reason: str) -> dict[str, Any]:
         host.slashed_shards += 1
@@ -391,7 +411,9 @@ class ComputeShareExchange:
         self._assert_conservation_unlocked()
         return {"accepted": False, "settled": False, "reason": reason, "host_reputation": host.reputation}
 
-    def _settle_single_unlocked(self, job: MarketJob, shard: MarketShard, host: HostNode, result: Any) -> dict[str, Any]:
+    def _settle_single_unlocked(
+        self, job: MarketJob, shard: MarketShard, host: HostNode, result: Any, ts: float
+    ) -> dict[str, Any]:
         total_debit = shard.payout_micro + shard.fee_micro
         job.remaining_escrow_micro -= total_debit
         self.accounts[host.owner_account] += shard.payout_micro
@@ -402,16 +424,25 @@ class ComputeShareExchange:
         shard.leased_by = None
         shard.result = result
         shard.verified_by_hosts = [host.host_id]
+        streak_info = self._apply_streak_unlocked(job, shard, [host], ts)
+        boss_info = self._maybe_settle_boss_unlocked(job, ts)
         self._assert_conservation_unlocked()
-        return {
+        out = {
             "accepted": True,
             "settled": True,
             "paid_micro": shard.payout_micro,
             "platform_fee_micro": shard.fee_micro,
         }
+        if streak_info:
+            host_pay = streak_info["hosts"][host.host_id]
+            out["paid_micro"] = host_pay["credited_micro"]
+            out["streak"] = host_pay
+        if boss_info:
+            out["boss"] = boss_info
+        return out
 
     def _settle_quorum_unlocked(
-        self, job: MarketJob, shard: MarketShard, h1: HostNode, h2: HostNode, result: Any
+        self, job: MarketJob, shard: MarketShard, h1: HostNode, h2: HostNode, result: Any, ts: float
     ) -> dict[str, Any]:
         total_debit = (shard.payout_micro * 2) + shard.fee_micro
         job.remaining_escrow_micro -= total_debit
@@ -424,14 +455,117 @@ class ComputeShareExchange:
         shard.leased_by = None
         shard.result = result
         shard.verified_by_hosts = [h1.host_id, h2.host_id]
+        streak_info = self._apply_streak_unlocked(job, shard, [h1, h2], ts)
+        boss_info = self._maybe_settle_boss_unlocked(job, ts)
         self._assert_conservation_unlocked()
-        return {
+        out = {
             "accepted": True,
             "settled": True,
             "paid_micro_each": shard.payout_micro,
             "platform_fee_micro": shard.fee_micro,
             "quorum_hosts": [h1.host_id, h2.host_id],
         }
+        if streak_info:
+            out["paid_micro_each"] = streak_info["hosts"][h1.host_id]["credited_micro"]
+            out["streak"] = streak_info["hosts"]
+        if boss_info:
+            out["boss"] = boss_info
+        return out
+
+    def _active_host_ids_unlocked(self) -> list[str]:
+        return [h.host_id for h in self.hosts.values() if h.online]
+
+    def _mint_bonus_unlocked(self, host: HostNode, amount_micro: int) -> None:
+        if amount_micro <= 0:
+            return
+        self.accounts[host.owner_account] = self.accounts.get(host.owner_account, 0) + int(amount_micro)
+        host.earned_micro += int(amount_micro)
+        self.total_deposited_micro += int(amount_micro)
+
+    def _apply_streak_unlocked(
+        self, job: MarketJob, shard: MarketShard, hosts: list[HostNode], ts: float
+    ) -> dict[str, Any] | None:
+        if self.streak is None:
+            return None
+        active = self._active_host_ids_unlocked()
+        per_host: dict[str, Any] = {}
+        retro_credited: set[tuple[str, str]] = set()
+        for host in hosts:
+            payout = self.streak.on_verified(
+                host.host_id,
+                job.job_id,
+                shard.shard_id,
+                shard.payout_micro,
+                ts,
+                active,
+            )
+            extra = payout.paid_micro - shard.payout_micro
+            self._mint_bonus_unlocked(host, extra)
+            credited = payout.paid_micro
+            for item in payout.retroactive:
+                key = (item["host_id"], item["day"])
+                if key in retro_credited:
+                    continue
+                retro_credited.add(key)
+                other = self.hosts.get(item["host_id"])
+                if other is None:
+                    continue
+                self._mint_bonus_unlocked(other, int(item["extra_micro"]))
+                if other.host_id == host.host_id:
+                    credited += int(item["extra_micro"])
+            info = payout.to_dict()
+            info["credited_micro"] = credited
+            per_host[host.host_id] = info
+        return {"hosts": per_host}
+
+    def _maybe_settle_boss_unlocked(self, job: MarketJob, ts: float) -> dict[str, Any] | None:
+        if self.streak is None:
+            return None
+        if any(self.shards[sid].status != "VERIFIED" for sid in job.shard_ids):
+            return None
+        contributions: dict[str, int] = {}
+        for sid in job.shard_ids:
+            for hid in self.shards[sid].verified_by_hosts:
+                contributions[hid] = contributions.get(hid, 0) + 1
+        result = self.streak.on_job_complete(job.job_id, contributions, ts)
+        if not result or not result.get("settled"):
+            return result
+        for hid, amount in dict(result.get("awards") or {}).items():
+            host = self.hosts.get(hid)
+            if host is not None:
+                self._mint_bonus_unlocked(host, int(amount))
+        return result
+
+    def streak_status(self, host_id: str | None = None, now: float | None = None) -> dict[str, Any]:
+        if self.streak is None:
+            return {"enabled": False, "devices": []}
+        ts = time.time() if now is None else now
+        report = self.streak.status(ts=ts, host_id=host_id)
+        report["enabled"] = True
+        return report
+
+    def designate_boss(
+        self,
+        job_id: str,
+        week: str | None = None,
+        pool_micro: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if self.streak is None:
+            raise ValueError("streak system is disabled")
+        if job_id not in self.jobs:
+            raise KeyError("Unknown job_id")
+        ts = time.time() if now is None else now
+        with self._lock:
+            boss = self.streak.designate_boss(job_id, week=week, pool_micro=pool_micro, ts=ts)
+            # If the job is already fully verified, settle immediately.
+            job = self.jobs[job_id]
+            settled = self._maybe_settle_boss_unlocked(job, ts)
+            self._assert_conservation_unlocked()
+            out = boss.to_dict()
+            if settled:
+                out["settlement"] = settled
+            return out
 
 
     def on_alert(self, callback: Any) -> None:
@@ -499,7 +633,11 @@ class ComputeShareHTTPServer:
     """Zero-dependency HTTP JSON API wrapping ComputeShareExchange."""
 
     def __init__(self, exchange: ComputeShareExchange | None = None, host: str = "127.0.0.1", port: int = 0) -> None:
-        self.exchange = exchange or ComputeShareExchange()
+        self.exchange = exchange or ComputeShareExchange(
+            streak_config=StreakConfig.from_env(),
+            streak_path=str(default_streak_path()),
+            streak_persist=True,
+        )
         self.host = host
         self._requested_port = port
         self._httpd: socketserver.ThreadingMixIn | Any = None
@@ -535,6 +673,11 @@ class ComputeShareHTTPServer:
             def do_GET(self) -> None:
                 if self.path == "/v1/market/summary":
                     self._reply(200, ex.summary())
+                elif self.path == "/v1/streak" or self.path.startswith("/v1/streak?"):
+                    self._reply(200, ex.streak_status())
+                elif self.path.startswith("/v1/streak/"):
+                    host = self.path.split("/v1/streak/", 1)[1]
+                    self._reply(200, ex.streak_status(host_id=host))
                 elif self.path.startswith("/v1/ledger/"):
                     acct = self.path.split("/v1/ledger/", 1)[1]
                     self._reply(200, {"account": acct, "balance_micro": ex.balance(acct)})
@@ -577,6 +720,13 @@ class ComputeShareHTTPServer:
                             float(b.get("kernel_ms", 5.0)),
                         )
                         self._reply(200, out)
+                    elif self.path == "/v1/streak/boss":
+                        boss = ex.designate_boss(
+                            b["job_id"],
+                            week=b.get("week"),
+                            pool_micro=int(b["pool_micro"]) if "pool_micro" in b else None,
+                        )
+                        self._reply(200, boss)
                     else:
                         self._reply(404, {"error": "not_found"})
                 except Exception as exc:

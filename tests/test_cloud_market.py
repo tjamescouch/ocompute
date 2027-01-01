@@ -54,7 +54,8 @@ class ComputeShareMarketTests(unittest.TestCase):
         self.assertEqual(lease2["shard_id"], lease1["shard_id"])
         res_ok = ex.submit_result("studio-m3", lease2["shard_id"], true_c, kernel_ms=10.0, now=101.01)
         self.assertTrue(res_ok["settled"])
-        self.assertEqual(ex.balance("james_wallet"), 1_000_000)
+        self.assertGreaterEqual(res_ok["paid_micro"], 1_000_000)
+        self.assertEqual(ex.balance("james_wallet"), res_ok["paid_micro"])
         self.assertEqual(ex.balance(ex.PLATFORM_ACCOUNT), 100_000)
         # Thermal duty cooldown enforced: 10ms work @ 0.40 duty => 15ms rest window
         self.assertIsNone(ex.lease_shard("studio-m3", now=101.015))
@@ -88,12 +89,12 @@ class ComputeShareMarketTests(unittest.TestCase):
         self.assertEqual(l2["shard_id"], l1["shard_id"])
         r2 = ex.submit_result("l4-1", l2["shard_id"], ans, kernel_ms=0.0, now=11.1)
         self.assertTrue(r2["settled"])
-        self.assertEqual(ex.balance("h1"), 500_000)
-        self.assertEqual(ex.balance("h3"), 500_000)
+        self.assertGreaterEqual(ex.balance("h1"), 500_000)
+        self.assertGreaterEqual(ex.balance("h3"), 500_000)
         self.assertEqual(ex.balance(ex.PLATFORM_ACCOUNT), 100_000)
 
     def test_http_clearinghouse_end_to_end(self):
-        srv = ComputeShareHTTPServer()
+        srv = ComputeShareHTTPServer(ComputeShareExchange())
         base = srv.start()
         try:
             def post(path, body):
@@ -126,6 +127,11 @@ class ComputeShareMarketTests(unittest.TestCase):
                 summ = json.loads(r.read().decode())
             self.assertEqual(summ["verified_shards"], 1)
             self.assertEqual(summ["platform_revenue_micro"], 20_000)
+            with urllib.request.urlopen(base + "/v1/streak", timeout=5) as r:
+                streak = json.loads(r.read().decode())
+            self.assertTrue(streak["enabled"])
+            self.assertEqual(streak["devices"][0]["host_id"], "air-m1")
+            self.assertGreaterEqual(streak["devices"][0]["streak_days"], 1)
         finally:
             srv.stop()
 
@@ -182,10 +188,15 @@ class ComputeShareMarketTests(unittest.TestCase):
         self.assertEqual(stolen["reason"], "not_leased")
         self.assertEqual(ex.balance("t"), 0)
         self.assertEqual(ex.shards[lease["shard_id"]].status, "LEASED")
+        stolen_status = ex.streak_status("thief", now=1.1)
+        self.assertEqual(stolen_status["devices"][0]["streak_days"], 0)
         settled = ex.submit_result("honest", lease["shard_id"], out, kernel_ms=0.0, now=1.2)
         self.assertTrue(settled["settled"])
-        self.assertEqual(ex.balance("h"), 200_000)
+        self.assertGreaterEqual(settled["paid_micro"], 200_000)
+        self.assertEqual(ex.balance("h"), settled["paid_micro"])
         self.assertEqual(job.remaining_escrow_micro, 0)
+        honest_status = ex.streak_status("honest", now=1.2)
+        self.assertEqual(honest_status["devices"][0]["streak_days"], 1)
 
 
 if __name__ == "__main__":
