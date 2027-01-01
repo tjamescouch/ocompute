@@ -113,6 +113,18 @@ def test_a_ring_gives_the_oracle_answer_without_relaying(world, extra, monkeypat
 
 
 @needs_chrome
+@pytest.mark.parametrize("extra", ["", "&gpu=off"], ids=["default", "javascript"])
+def test_elementary_functions_are_as_good_as_rounding_allows(world, extra):
+    """A browser's own tanh loses its digits near zero."""
+    world.open(1, extra)
+    u = oc.unary
+    f = oc.omnijit(lambda x: tuple(u(k, x) for k in ("exp", "tanh", "sin", "cos")) + (u("log", u("abs", x) + 0.01), u("sqrt", u("abs", x))), rt=world.rt, via="(browser-ring, peers=1, strict=true)")
+    for scale in (1e-4, 0.01, 1.0, 4.0):
+        w = f((np.random.default_rng(0).normal(size=(48, 48)) * scale).astype(np.float32)).verify()
+        assert w.trust == "AGREE", (scale, w.evidence[-1].detail)
+
+
+@needs_chrome
 def test_the_ring_heals_when_a_tab_dies_mid_job(world, monkeypatch):
     world.open(3, "&gpu=off")
     split_evenly(monkeypatch)

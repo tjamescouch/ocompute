@@ -120,6 +120,14 @@ def test_a_wrong_answer_is_seen_at_any_size(world, x, fn, bend):
     assert jit(fn, rt)(x).verify().trust == "AGREE"
 
 
+@pytest.mark.parametrize("d,by", [(oc.f16, 1.015), (oc.f32, 1 + 9e-5), (oc.f64, 1 + 9e-10)], ids=["f16", "f32", "f64"])
+def test_a_small_error_that_rounding_cannot_explain_is_a_fault(world, d, by):
+    """Doubling is exact, so even an error under the flat tolerance is a fault."""
+    x = np.linspace(1, 2, 64).astype(d.storage)
+    assert jit(double, world(Bent(bend=lambda o: o * by), OracleBackend()))(x).verify().trust == "DISAGREE"
+    assert jit(double, world(Bent(), OracleBackend()))(x).verify().trust == "AGREE"
+
+
 def test_one_loose_input_does_not_loosen_another_output(world):
     rt = world(Bent(bend=lambda o: o * 1.01 if o.dtype == np.float64 else o), OracleBackend())
     w = jit(lambda a, b: (a * 2, b + b), rt)(np.ones(3), np.ones(3, np.float16))
@@ -239,12 +247,26 @@ def test_when_two_targets_differ_neither_is_blamed_but_it_is_said(world):
     assert w.provenance[0].target == "bent" and any("disagreed" in n for n in w.notes)
 
 
-def test_a_fault_in_a_pipeline_is_remembered(world):
-    rt = world(Bent("a", lambda o: o + 1), Bent("b"), OracleBackend())
+@pytest.mark.parametrize("bad", ["a", "b"])
+def test_a_fault_in_a_pipeline_is_pinned_on_the_stage_that_made_it(world, bad):
+    rt = world(*(Bent(n, (lambda o: o + 1) if n == bad else lambda o: o) for n in "ab"), OracleBackend())
     f = jit(lambda a: (a * 2 + 3) * a, rt, "pipeline(a, b)")
     x = np.arange(4, dtype=np.int32)
     assert f(x).verify().trust == "DISAGREE"
-    assert any("disagreed" in n for n in f(x).notes)
+    assert {t for _, t in rt.jit.wrong} == {bad} and not rt.jit.suspects
+    w = f(x)
+    assert bad not in {r.target for r in w.provenance} and any("disagreed" in n for n in w.notes)
+    np.testing.assert_array_equal(w.value, (x * 2 + 3) * x)
+
+
+def test_a_fault_that_does_not_show_again_is_pinned_on_nobody(world):
+    b = Bent("b", lambda o: o + 1)
+    rt = world(Bent("a"), b, OracleBackend())
+    f = jit(lambda a: (a * 2 + 3) * a, rt, "pipeline(a, b)")
+    w = f(np.arange(4, dtype=np.int32))
+    b.bend = lambda o: o
+    assert w.verify().trust == "DISAGREE" and not rt.jit.wrong
+    assert any("which was wrong is not known" in n for n in f(np.arange(4, dtype=np.int32)).notes)
 
 
 # ---------------------------------------------------------------- 7. false alarms
@@ -285,6 +307,24 @@ def test_correct_f32_programs_are_never_called_wrong(name, world):
         g, x = random_graph(s, oc.f32)
         said[rt.run(g, x, name, False).verify().trust] += 1
     assert said["DISAGREE"] == 0 and said["AGREE"] >= 50, said
+
+
+@pytest.mark.parametrize("name", ["cpu", "metal"])
+@pytest.mark.parametrize("d", [oc.f16, oc.f32, oc.f64], ids=str)
+def test_no_correct_function_is_called_wrong(name, d, world):
+    """Every elementary function over its useful range, and sums, divisions and products of them."""
+    b = make(name)
+    rt = world(b, OracleBackend())
+    u = oc.unary
+    fns = [lambda x: u("exp", x), lambda x: u("log", u("abs", x) + 0.01), lambda x: u("sqrt", u("abs", x)), lambda x: u("tanh", x), lambda x: u("sin", x), lambda x: u("cos", x),
+           lambda x: 1.0 / (x * x + 0.1), lambda x: (x / 3.0).sum(0), lambda x: (x * x).sum(), lambda x: x @ x.T, lambda x: u("exp", -x * x) * u("sin", x) / (1.0 + u("exp", x))]
+    for scale in (0.01, 1.0, 4.0):
+        x = (np.random.default_rng(0).normal(size=(48, 48)) * scale).astype(d.storage)
+        for i, fn in enumerate(fns):
+            g, _ = oc.trace(fn, [(d, x.shape)])
+            if not b.refuses(g) and (d is not oc.f64 or "fp64" in b.capabilities):
+                w = rt.run(g, [x], name).verify()
+                assert w.trust != "DISAGREE", (i, scale, w.evidence[-1].detail)
 
 
 def test_wrong_f32_programs_are_still_caught(world):

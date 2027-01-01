@@ -15,7 +15,7 @@ import numpy as np
 from . import memory
 from .backends.base import Backend, BackendError
 from .interp import _ufunc2
-from .cluster import Cluster, tile_width
+from .cluster import Cluster
 from .ir import DType, Graph, IRError, ShardSpec, analyze_shards, dtype_of, infer_dtype, trace, wire_name
 from .jit import Jit
 from .router import OffLanError, Placement, Policy, Router, RoutingError, parse_via, whole
@@ -75,6 +75,7 @@ class Runtime:
         self._runs = itertools.count(1)
         self.cluster = Cluster(self)
         self._specs: collections.OrderedDict[tuple, ShardSpec | None] = collections.OrderedDict()
+        self.stages: collections.OrderedDict[str, object] = collections.OrderedDict()  # of recent pipelines, by hash
         for b in default_backends() if backends is None else backends:
             self.register(b)
 
@@ -207,11 +208,18 @@ class Runtime:
     def _run_cluster(self, g: Graph, inputs: list[np.ndarray], p: Policy, parents) -> tuple[list[np.ndarray], tuple[Record, ...]]:
         targets = self.router.cluster_targets(p)
         spec = self._spec(g, p.opt("axis"))
-        width = min(spec.extent, p.opt("tile") or tile_width(spec)) if spec else 0
+        width = self.cluster.width(spec, p) if spec else 0
+        barred = {b.name: why for b in targets if (why := self.jit.wrong.get((g.hash, b.name)))}
+        if barred:
+            targets = [b for b in targets if b.name not in barred]
+            if p.strict or not targets:
+                raise BackendError("; ".join(barred.values()))
+            p = replace(p, targets=tuple(b.name for b in targets) if p.targets else (), exclude=(*p.exclude, *barred))
         if spec is None or width == spec.extent:
             if spec is None and p.strict:
                 raise IRError("cannot spread this graph over a cluster: no independent axis of length at least 2")
             pl = self.router.place(whole(g), replace(p, cluster=False))
+            pl.notes += barred.values()
             pl.notes.insert(0, "no independent axis to spread; ran whole" if spec is None else "too little work to spread; ran whole")
             outs, rec = self._stage(pl, inputs, p, parents)
             return outs, (rec,)
@@ -230,7 +238,7 @@ class Runtime:
             slots, lanes = self.cluster.run(spec, inputs, p, targets, width)
             inv_outs, inv_recs = ([], ()) if inv is None else ((r := inv.result())[0], (r[1],))
         fate = lambda x: "did no work" if not x.leases else "was lost" if x.state == "gone" else "failed and came back"  # noqa: E731
-        missed = [f"{x.target.name} {fate(x)}: {x.why}" for x in lanes if x.why and (x.leases or p.targets or x.strikes)]
+        missed = list(barred.values()) + [f"{x.target.name} {fate(x)}: {x.why}" for x in lanes if x.why and (x.leases or p.targets or x.strikes)]
         records = []
         for x in lanes:
             for h, t in x.tallies.items():
@@ -247,6 +255,7 @@ class Runtime:
         if p.cluster:
             return self._run_cluster(g, inputs, p, parents)
         plan = self.router.route(g, p)
+        self._bar(g, plan)
         if plan.shard_spec is not None:
             return self._run_sharded(g, plan, inputs, p, parents)
         if len(plan.placements) == 1 and not p.pipeline:
@@ -255,11 +264,24 @@ class Runtime:
         env = {f"in{i}": x for i, x in enumerate(inputs)}
         records: list[Record] = []
         for pl in plan.placements:
+            self.stages[pl.stage.graph.hash] = pl.stage
+            while len(self.stages) > 256:
+                self.stages.popitem(last=False)
             outs, rec = self._stage(pl, [env[w] for w in pl.stage.takes], p, (records[-1].id,) if records else parents)
             env.update(zip(pl.stage.gives, outs))
             records.append(rec)
         final = [np.array(o.data) if (w := wire_name(o)) is None else env[w] for o in g.outputs]
         return final, tuple(records)
+
+    def _bar(self, g: Graph, plan) -> None:
+        """Take out of `plan` the targets that were proved wrong on this program."""
+        for pl in plan.placements:
+            tries = [pl.target, *pl.fallbacks]
+            left = [b for b in tries if (g.hash, b.name) not in self.jit.wrong]
+            if not left:
+                raise BackendError("; ".join(self.jit.wrong[g.hash, b.name] for b in tries))
+            pl.notes += [self.jit.wrong[g.hash, b.name] for b in tries[:tries.index(left[0])]]
+            pl.target, pl.fallbacks = left[0], left[1:]
 
     def _check_referee(self, p: Policy):
         """Refuse a `verify=` that could never work before anything runs."""

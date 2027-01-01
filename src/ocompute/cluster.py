@@ -317,6 +317,10 @@ class Cluster:
         with board.cond:
             return _board_snapshot(board, live=True)
 
+    @staticmethod
+    def width(spec: ShardSpec, policy) -> int:
+        return min(spec.extent, policy.opt("tile") or tile_width(spec))
+
     def _lane(self, board: Board, lane: Lane, spec: ShardSpec, policy, width: int, run: Callable) -> None:
         b, router = lane.target, self.rt.router
         g = spec.graph_for(width)
@@ -381,7 +385,7 @@ class Cluster:
                         raise BackendError(why)
                     if doubt := self.rt.jit.suspects.get((h, b.name)):
                         notes.append(doubt)
-                parts, tallies = b.run_lease({w: spec.graph_for(w) for w in widths}, axes, arrays, start, stop, widths, folds, name, width)
+                parts, tallies = b.run_lease({w: spec.graph_for(w) for w in widths}, axes, arrays, start, stop, widths, folds, name, width, lambda: board.over)
                 for t in tallies.values():
                     t.add(Tally(notes=notes))
             else:

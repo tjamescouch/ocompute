@@ -12,6 +12,7 @@ from test_sharding import ShardToy
 
 import ocompute as oc
 from ocompute import cluster, wire, worker
+from ocompute.backends import remote
 from ocompute.backends.base import BackendError
 from ocompute.backends.cpu import CpuBackend
 from ocompute.interp import evaluate
@@ -315,7 +316,73 @@ def test_a_witness_covers_the_whole_cluster(toys):
     assert f.on("cluster(a, b, tile=2)")(*x).verify().trust == "DISAGREE"
 
 
+@pytest.mark.parametrize("via", ["cluster(a, b, tile=2)", "cluster(tile=2)", "shard(a, b)"])
+def test_only_the_machine_that_was_wrong_is_barred(toys, via):
+    rt, a, b, c = toys
+    rt.register(__import__("ocompute.backends.oracle", fromlist=["x"]).OracleBackend()).auto = False
+    f = oc.omnijit(product, rt=rt)
+    x = [oc.array(v, P) for v in operands()]
+    b.bend = lambda outs: [o ^ 1 for o in outs]
+    a.hook = c.hook = lambda: time.sleep(0.005)  # so that b does some
+    v = f.on(via)(*x).verify()
+    assert v.trust == "DISAGREE" and "b disagreed with" in v.evidence[-1].detail["quarantine"]
+    assert {t for _, t in rt.jit.wrong} == {"b"} and not rt.jit.suspects
+    b.runs = 0
+    for again in (via, "cluster(b, a, tile=4)", "b"):  # nor in tiles of another size, nor whole
+        w = f.on(again)(*x)
+        assert not b.runs and w.verify().trust == "AGREE" and any("disagreed" in n for n in w.notes), again
+    with pytest.raises(BackendError, match="disagreed"):
+        f.on("cluster(a, b, tile=2, strict=true)")(*x)
+    with pytest.raises(BackendError, match="disagreed"):
+        f.on("cluster(b, tile=2)")(*x)
+    oc.omnijit(lambda p, q: p @ q + p @ q, rt=rt).on("(b, strict=true)")(*x)  # another program may still use it
+    assert b.runs
+
+
 # ---------------------------------------------------------------- real processes
+
+
+@pytest.fixture
+def hung(two):
+    """Two workers, one of them stopped while it holds a lease of a job that has ended."""
+    rt, a, b = two
+    x = np.random.default_rng(0).normal(size=(600, 400))
+    f = oc.omnijit(lambda x: oc.reduce("add", oc.unary("tanh", x) * x, (0, 1)), rt=rt)
+    want = f.on("cluster(tile=2)")(x).value
+    a.timeout, proc = 100.0, a.pipe.proc
+    os.kill(proc.pid, signal.SIGSTOP)
+    try:
+        assert f.on("cluster(tile=2)")(x).value.tobytes() == want.tobytes()
+        yield f, x, a, proc
+    finally:
+        if proc.poll() is None:
+            os.kill(proc.pid, signal.SIGKILL)
+
+
+needs_stop = pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="needs SIGSTOP")
+
+
+@needs_stop
+def test_later_calls_do_not_wait_for_a_hung_worker(monkeypatch, request):
+    monkeypatch.setattr(remote, "GRACE_S", 90.0)  # so that it is still hung at the end, however slow the machine
+    f, x, a, proc = request.getfixturevalue("hung")
+    for via in ("local-1", "auto", "cluster(tile=2)"):
+        w = f.on(via)(x)
+        # No clock: a busy machine is slow for reasons of its own. The worker still being hung shows that nobody waited for it.
+        assert proc.poll() is None and not a.lock.acquire(blocking=False), via
+        assert "local-0" not in {r.target for r in w.provenance}, (via, w.notes)
+
+
+@needs_stop
+def test_a_hung_worker_is_stopped_and_started_again(monkeypatch, request):
+    monkeypatch.setattr(remote, "GRACE_S", 1.0)
+    f, x, a, proc = request.getfixturevalue("hung")
+    assert proc.wait(30) == -signal.SIGKILL
+    with a.lock:  # once the lease has been given up
+        assert a.pipe.proc is not proc
+    a._busy_until = 0.0
+    w = f.on("(local-0, strict=true)")(x)
+    assert w.provenance[0].target == "local-0" and a.pipe.proc.poll() is None
 
 
 def test_workers_agree_and_shared_inputs_go_over_once(two):

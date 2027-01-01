@@ -47,7 +47,7 @@ random programs over 14 carriers: `f16 f32 f64 i32 i64 u32 u64 u1`, four `GF(p)`
 |---|---|---|
 | CPU (C, 64-way SWAR for bits) | random programs | works |
 | Metal (through MLX) | random programs on an M3 Ultra | works |
-| FPGA overlay, simulated | random programs in Icarus Verilog; small ones **proved equal for every input** with yosys | works in simulation |
+| FPGA overlay, simulated | random programs in Icarus Verilog; for small ones yosys also **proves, for every input, that scheduling changed nothing** (the overlay program against the gates it was made from) | works in simulation; the step from your program to gates, and the overlay circuit itself, are tested, not proved |
 | FPGA board | the full design driven through its serial pins in simulation | **never run on a board** |
 | Browser ring | random programs in headless Chrome, 3 peers, WebGPU and JavaScript; a tab killed mid-job | works on one machine |
 | CUDA | the emitted CUDA C run on a CPU through a stand-in for CuPy | **never run on an NVIDIA GPU** |
@@ -87,9 +87,13 @@ numpy interpreter, the most independent referee; CPU, Metal, CUDA and the ring s
 `GF(p)` is also tried at random points; a wrong polynomial of no greater degree `d` slips past `K` of them
 with probability at most `(d/p)^K`. That step is skipped when either side is a rented machine, since it means more paid runs.
 
-Exact carriers must match to the last bit. Each real is held to what rounding could do to it, worked out from the program. Where
+Exact carriers must match to the last bit. Each real is held to a bound on what rounding could do to it, worked out from the program
+and your inputs; an error past that bound is a fault however small it is. The bound is a worst case, so it is loose for long sums and
+ill-conditioned programs, and an error within it can still pass as `AGREE`. Passing `tol=` replaces the bound with your own. Where
 rounding alone could tip a result either way (a comparison at a tie, say) the check says `UNDECIDED` and the answer stays
-`UNVERIFIED`. A target that the interpreter proves wrong is not used for that program again in the same process.
+`UNVERIFIED`. A target that the interpreter proves wrong is not used for that program again in the same process. If several
+targets shared the work, each is run again alone, on its part, to find which was wrong. A fault that does not show again cannot be pinned on
+one of them, so all stay in use and later answers carry a note saying so.
 
 **Numbers.** The same rules hold on every target, and they are numpy's where numpy has one.
 
@@ -116,6 +120,8 @@ python3 -m ocompute.guard --limit 32G -- python3 script.py
 **Jobs.** `python3 -m ocompute.mcp` lets an MCP client such as Claude submit jobs: a graph, or an expression like `(a @ b + a).sum(0)` that is parsed
 and never evaluated as Python. `ocompute.jobs.handle` is the same queue for an HTTP server to mount at `/jobs`, behind a bearer key. Jobs live in memory, so a restart loses them.
 
+**Compute Streak.** Worker nodes on Compute Share earn a daily streak when they finish at least one leased, verified shard. The calendar day is `America/Edmonton` unless `OCOMPUTE_STREAK_TZ` says otherwise. Unverified or lease-less results never count. Each streak day adds `0.05` to the payout multiplier, capped at `2.0` after 20 days. A missed day halves the streak (floor), once per missed day. After verification, a jackpot roll (`HMAC-SHA256` of `job_id:shard_id` with a server secret, default 1/200) pays 50× base credits. If every registered online node finishes a verified job the same day, that day's payouts get a further `1.5×` fleet combo; combo stacks multiplicatively with the streak multiplier. One designated boss job per ISO week, if fully verified by Sunday end-of-day, splits a bonus pool by verified contribution and records a badge. Bonus math is integer micro-credits. Buyer escrow still pays the base payout; streak, jackpot, combo, and boss extras are platform-issued credits. `GET /v1/streak` and `python -m ocompute.streak status` show per-device streak, multiplier, last active day, jackpots, combo, and boss state. Set `OCOMPUTE_STREAK_PATH` to persist the ledger.
+
 **Browser ring.** `print(oc.browser_ring())`, then open that address in a few tabs. The local server only
 introduces the tabs and feeds the first one; tensors between stages go from tab to tab. Pass
 `host="0.0.0.0"` for other machines. Browsers offer WebGPU only on localhost or https, so give
@@ -141,9 +147,23 @@ w = f.on("cluster")(a, b)                # every healthy target; or name them, a
 ```
 
 Each machine compiles the kernel for itself and pulls work sized to the speed it shows. Inputs that every tile needs are sent to it once.
-Work held by a machine that dies or stalls is done by another. The program alone decides where the cuts fall, so a float sum comes out
-the same to the last bit whichever machines of one kind took part. [examples/cluster.py](examples/cluster.py) kills a worker halfway to show it.
-On an M3 Ultra, 4 one-core workers drew a Mandelbrot set 2.7 times as fast as one, and 16 did it 5.3 times as fast (998 ms to 190 ms). Programs whose
+Work held by a machine that dies or stalls is done by another. A worker still silent
+30 s after its job ended is stopped, and started again when next needed; until then, later calls go elsewhere. One that hangs while idle is
+noticed at the next call that considers it, which can take 20 s. If the process that started the job stops, the job is lost. The program alone decides where the cuts fall, so a float sum comes out
+the same to the last bit whichever machines of one kind took part. [examples/cluster.py](examples/cluster.py) kills a worker partway to show it.
+
+A cluster on one machine is for trying things out, not for speed: the plain `cpu` target does the same work with less overhead.
+[benchmarks/cluster.py](benchmarks/cluster.py) draws a Mandelbrot set each way. On an M3 Ultra that was also doing other work, 31 December 2026,
+median of 9 whole calls:
+
+| 1536² | |
+|---|---|
+| 1 one-core worker | 217 ms |
+| 4 one-core workers | 91 ms (2.4 times as fast) |
+| `cpu`, 4 threads, no cluster | 51 ms |
+| `metal`, no cluster | 119 ms |
+
+At 4096² the 4 workers were 3.4 times as fast as one, level with `cpu`. Speed across several machines has not been measured. Programs whose
 parts must exchange data as they go run whole, on one machine.
 
 **LAN.** `for n in oc.lan_nodes(): oc.runtime().register(n)` adds each machine in Command Center's registry

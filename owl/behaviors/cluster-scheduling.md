@@ -22,7 +22,7 @@ Running one program on many machines that differ in speed, join late, stall or d
 
 ## Failure Modes
 - **A target fails:** its lease is queued again. A fault that may pass is forgiven once, and a dead worker process is started again; two in a row, or one that cannot pass, and the target is let go with a note.
-- **A target stalls:** once its lease has taken twice as long as it should, an idle target runs the same lease, and the first answer wins. The answer does not wait for the stalled one.
+- **A target stalls:** once its lease has taken twice as long as it should, an idle target runs the same lease, and the first answer wins. The answer does not wait for the stalled one, and neither do later calls: a worker that is busy for more than half a second counts as over its limits. One still silent 30 s after its job ended is stopped, and started again when next needed.
 - **A target is over its load or memory limits, or is rated ten times slower at one tile than another at the whole job:** held in reserve, and used only if no healthy target is left.
 - **A target's machine is hot:** it takes no lease until it is calm, and a warm one rests after each lease for as long as it worked ([thermal-management](thermal-management.md)). If every target left stays hot for `heat_wait` seconds (600), the job fails.
 - **A worker stops part way to cool down:** its lease goes back to the queue and is not held against it.

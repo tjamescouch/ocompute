@@ -34,6 +34,7 @@ class Telemetry:
     throttled: bool = False
     heat: int | None = None  # 0 calm, 1 warm, 2 or more hot, None: nothing reports it
     heat_source: str = ""
+    busy: str = ""  # what it is doing instead of answering
 
 
 @dataclass

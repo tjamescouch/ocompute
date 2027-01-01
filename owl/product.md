@@ -4,7 +4,7 @@ An omni-JIT compilation and heterogeneous dispatch library that just-in-time low
 
 ## Components
 - [ir](components/ir.md) - Domain-polymorphic intermediate representation spanning tensors, semirings, finite fields, bitwise logic, and variational objectives
-- [omni-jit](components/omni-jit.md) - Tiered just-in-time compiler lowering IR graphs on the fly into device-native shaders, kernels, or microsecond FPGA overlay configurations
+- [omni-jit](components/omni-jit.md) - Tiered just-in-time compiler lowering IR graphs on the fly into device-native shaders, kernels, or FPGA overlay configurations that need no place and route
 - [fabric-router](components/fabric-router.md) - Telemetry-, latency-, and budget-aware scheduler matching JIT-compiled stages to available compute targets
 - [backends](components/backends.md) - Uniform runtime drivers for local GPUs, FPGAs, burst cloud accelerators, and WebRTC/WebGPU browser rings
 - [jobs](components/jobs.md) - Job queue, HTTP handler and MCP server that never ask for hardware

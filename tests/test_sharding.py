@@ -418,6 +418,11 @@ def test_planted_fault_on_one_shard_is_caught_including_random_points(trio):
     v_ref = v.verify(on_disagree="reference")
     np.testing.assert_array_equal(v_ref.value, f.on("oracle")(x).value)
 
+    again = f.on("shard(fast, mid)")(x)
+    assert again.trust == "UNVERIFIED" and "mid" not in {r.target for r in again.provenance}  # and only the culprit is barred
+    assert "fast" in {r.target for r in again.provenance}
+    rt.jit.wrong.clear()  # mended
+
     # Fault 2: right at x = 0, wrong elsewhere on shard 2 -> caught by random GF(p) points!
     b.bend = lambda outs: [np.where(outs[0] == 0, outs[0], (outs[0] + 1) % 101)]
     zeros = oc.array(np.zeros((6, 2), dtype=int), F101)
