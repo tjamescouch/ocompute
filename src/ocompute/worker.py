@@ -11,6 +11,7 @@ from __future__ import annotations
 import collections
 import os
 import sys
+import threading
 import time
 from dataclasses import asdict
 
@@ -184,9 +185,14 @@ def listen(bind: str) -> None:
     sock.listen(8)
     bound = sock.getsockname()
     print(f"listening {bound[0]}:{bound[1]}", file=sys.stderr, flush=True)
-    advert = discovery.advertise(bound[1])
-    if getattr(advert, "why", ""):
-        print(f"not advertising: {advert.why}", file=sys.stderr, flush=True)
+    held: dict = {"advert": discovery.NullAdvert()}
+
+    def publish():  # Bonjour must not hold accept: a slow register would stall every client
+        held["advert"] = discovery.advertise(bound[1])
+        if why := getattr(held["advert"], "why", ""):
+            print(f"not advertising: {why}", file=sys.stderr, flush=True)
+
+    threading.Thread(target=publish, daemon=True, name="ocompute-advertise").start()
     try:
         while True:
             conn, addr = sock.accept()
@@ -206,7 +212,7 @@ def listen(bind: str) -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        advert.close()
+        held["advert"].close()
         sock.close()
         rt.close()
 

@@ -2,11 +2,13 @@
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
 
 import ocompute as oc
+from ocompute import discovery, worker
 from ocompute.backends.remote import TcpBackend
 from ocompute.runtime import Runtime
 from ocompute.token import ensure_token, hello_head, hello_ok, hello_reply, load_token, tokens_match
@@ -70,6 +72,31 @@ def test_worker_requires_the_fleet_token_when_configured(tmp_path, monkeypatch):
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_listen_accepts_while_advertise_is_slow(monkeypatch):
+    gate = threading.Event()
+
+    def slow(*_a, **_k):
+        gate.wait(30)
+        return discovery.NullAdvert()
+
+    monkeypatch.setattr(worker.discovery, "advertise", slow)
+    port = _free()
+    threading.Thread(target=worker.listen, args=(f"127.0.0.1:{port}",), daemon=True).start()
+    deadline, b = time.monotonic() + 5, None
+    while time.monotonic() < deadline:
+        b = TcpBackend("far", "127.0.0.1", port, token="")
+        if b.probe().available:
+            break
+        b.close()
+        time.sleep(0.05)
+    try:
+        assert b is not None and b.probe().available
+    finally:
+        if b:
+            b.close()
+        gate.set()
 
 
 def _free():
