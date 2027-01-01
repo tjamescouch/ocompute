@@ -3,6 +3,7 @@ import json
 import pathlib
 import socket
 import sys
+import threading
 import time
 
 import numpy as np
@@ -137,3 +138,18 @@ def test_a_budget_stops_a_run(tmp_path, rt, via, session):
     if session < 1:
         with pytest.raises(oc.RoutingError, match="spent"):
             oc.omnijit(square, rt=rt).on(via)(X)
+
+
+def test_closing_a_worker_pipe_twice_or_from_two_threads_is_quiet():
+    b = oc.RemoteBackend("far", WORKER)
+    assert b.probe().available
+    b.pipe.close()
+    b.pipe.close()
+    b = oc.RemoteBackend("far", WORKER)
+    assert b.probe().available
+    threads = [threading.Thread(target=b.pipe.close) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert b.pipe.proc is None and b.pipe.err is None
