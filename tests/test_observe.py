@@ -28,6 +28,21 @@ def graph_and_inputs():
     return spec, [x]
 
 
+def test_new_event_kinds_drive_the_same_aggregation():
+    s = apply(empty(), observe.event("job_submitted", t=1.0, job=1, tiles=2, state="running"))
+    s = apply(s, observe.event("compile_start", t=1.05, node="cpu", backend="CPU"))
+    assert s["nodes"]["cpu"]["compiling"] is True
+    s = apply(s, observe.event("compile_end", t=1.1, node="cpu", backend="CPU", ok=True))
+    s = apply(s, observe.event("tile_dispatched", t=1.2, node="cpu", backend="CPU", first=0, last=2, tiles=2, job=1))
+    s = apply(s, observe.event("tile_done", t=1.4, node="cpu", backend="CPU", first=0, last=2, tiles=2, witness="pass", job=1))
+    s = apply(s, observe.event("witness_verdict", t=1.4, node="cpu", backend="CPU", first=0, last=2, witness="pass", job=1))
+    s = apply(s, observe.event("job", t=1.5, job=1, tiles=2, state="done", trust="AGREE"))
+    assert s["grid"] == ["cpu", "cpu"] and s["done"] == 2
+    assert s["nodes"]["cpu"]["witness_pass"] == 1 and s["trust"] == "AGREE"
+    assert snapshot(s, 1.5)["trust"] == "AGREE"
+    assert [e["kind"] for e in snapshot(s, 1.5)["compiles"]] == ["compile_start", "compile_end"]
+
+
 def test_apply_is_pure_and_paints_tiles_by_node():
     s0 = empty()
     s1 = apply(s0, observe.event("job", t=1.0, job=1, tiles=4, state="running"))
@@ -87,9 +102,12 @@ def test_watch_board_emits_join_lease_and_tile():
     finally:
         rt.close()
     kinds = [e["kind"] for e in feed.state["recent"]]
-    assert "job" in kinds and "join" in kinds and "lease" in kinds and "tile" in kinds
-    tiles = [e for e in feed.state["recent"] if e["kind"] == "tile"]
+    assert "job_submitted" in kinds and "join" in kinds and "tile_dispatched" in kinds and "tile_done" in kinds
+    assert "compile_start" in kinds and "compile_end" in kinds and "witness_verdict" in kinds
+    tiles = [e for e in feed.state["recent"] if e["kind"] == "tile_done"]
     assert tiles and all(e["witness"] == "pass" for e in tiles)
+    verdicts = [e for e in feed.state["recent"] if e["kind"] == "witness_verdict"]
+    assert verdicts and all(e["witness"] == "pass" for e in verdicts)
     snap = feed.snap()
     assert snap["done"] == snap["tiles"] > 0
     assert {n["name"] for n in snap["nodes"]} >= {"fast", "slow"}
@@ -107,8 +125,10 @@ def test_a_bent_target_is_a_witness_fail():
         oc.omnijit(lambda v: v + 1, via="cluster(bent, good, tile=4)", rt=rt)(x)
     finally:
         rt.close()
-    fails = [e for e in feed.state["recent"] if e["kind"] == "tile" and e["node"] == "bent"]
+    fails = [e for e in feed.state["recent"] if e["kind"] == "tile_done" and e["node"] == "bent"]
     assert fails and all(e["witness"] == "fail" for e in fails)
+    bad = [e for e in feed.state["recent"] if e["kind"] == "witness_verdict" and e["node"] == "bent"]
+    assert bad and all(e["witness"] == "fail" for e in bad)
 
 
 def test_parse_node_accepts_lan_and_loopback_only():
@@ -145,11 +165,11 @@ def test_snapshot_matches_the_public_schema():
     feed = Feed()
     feed.emit(observe.event("join", node="cpu", backend="CPU", status="ready"))
     snap = feed.snap()
-    for key in ("job", "job_state", "tiles", "done", "grid", "nodes", "order", "progress", "recent", "now", "colors"):
+    for key in ("job", "job_state", "tiles", "done", "grid", "nodes", "order", "progress", "recent", "compiles", "now", "colors", "trust"):
         assert key in snap and key in SCHEMA
     node = snap["nodes"][0]
     for key in ("name", "backend", "status", "why", "tiles", "leases", "busy", "jobs_per_s",
-                "witness_pass", "witness_fail", "witness_rate", "spark", "color"):
+                "witness_pass", "witness_fail", "witness_rate", "spark", "color", "compiling"):
         assert key in node and f"node.{key}" in SCHEMA
 
 
@@ -207,7 +227,7 @@ def test_demo_dashboard_serves_the_same_page_over_observe():
          "--port", str(ui_port), "--observe-port", str(observe_port)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        html = _wait_http(f"http://127.0.0.1:{ui_port}/", timeout=20)
+        html = _wait_http(f"http://127.0.0.1:{ui_port}/", timeout=60, proc=proc)
         assert "ocompute fleet" in html and "fleet.js" in html
         state = _wait_state(f"http://127.0.0.1:{observe_port}/state", timeout=30)
         assert state["nodes"], state
@@ -250,10 +270,13 @@ def _wait_listen(proc, timeout=8):
     raise AssertionError(f"worker did not listen: {buf!r}")
 
 
-def _wait_http(url, timeout=20):
+def _wait_http(url, timeout=20, proc=None):
     end = time.monotonic() + timeout
     last = None
     while time.monotonic() < end:
+        if proc is not None and proc.poll() is not None:
+            err = proc.stderr.read() if proc.stderr else ""
+            raise AssertionError(f"demo exited {proc.returncode} before {url}: {err}")
         try:
             with urllib.request.urlopen(url, timeout=1) as r:
                 return r.read().decode()

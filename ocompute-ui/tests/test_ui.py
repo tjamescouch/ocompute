@@ -96,7 +96,7 @@ def test_ui_serves_the_page_and_proxies_state(observe):
         port = srv.httpd.server_address[1]
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r:
             html = r.read().decode()
-        assert "ocompute fleet" in html and "fleet.js" in html
+        assert "ocompute fleet" in html and "fleet.js" in html and 'id="stage"' in html
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/state", timeout=3) as r:
             state = json.loads(r.read().decode())
         assert state["nodes"][0]["name"] == "cpu"
@@ -104,6 +104,7 @@ def test_ui_serves_the_page_and_proxies_state(observe):
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/fleet.js", timeout=3) as r:
             js = r.read().decode()
         assert "/events" in js and "/state" in js
+        assert "requestAnimationFrame" in js and "tile_dispatched" in js and "compile_start" in js
     finally:
         srv.stop()
 

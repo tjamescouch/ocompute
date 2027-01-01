@@ -6,7 +6,9 @@ This is the public interface a UI consumes. It serves no pages.
     GET /events  the same snapshots as `data:` lines
     GET /schema  field names of a snapshot
 
-Snapshot fields are listed in `observe.SCHEMA`.
+Snapshot fields are listed in `observe.SCHEMA`. `recent` holds the live
+events a UI animates: job_submitted, tile_dispatched, compile_start,
+compile_end, tile_done, witness_verdict.
 """
 from __future__ import annotations
 

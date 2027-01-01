@@ -35,7 +35,8 @@ SCHEMA = {
     "nodes": "list of node cards, in join order",
     "order": "list of node names",
     "progress": "done / tiles, or 0",
-    "recent": "latest events, at most 40",
+    "recent": "latest events, at most 120",
+    "compiles": "latest compile_start and compile_end events, at most 16",
     "now": "monotonic seconds of this snapshot",
     "colors": "node name to CSS color",
     "node.name": "str",
@@ -51,6 +52,9 @@ SCHEMA = {
     "node.witness_rate": "pass / (pass + fail), or null",
     "node.spark": "recent cumulative tile counts",
     "node.color": "CSS color",
+    "node.compiling": "bool, a kernel compile is in flight on this node",
+    "trust": "job Witness: AGREE, DISAGREE, UNVERIFIED, … or empty",
+    "event.kind": "job_submitted, tile_dispatched, compile_start, compile_end, tile_done, witness_verdict, join, lost, fail, job",
 }
 
 
@@ -64,6 +68,8 @@ def backend_kind(target) -> str:
         return "Metal"
     if "cuda" in caps or name == "cuda":
         return "CUDA"
+    if "fpga" in caps or name.startswith("fpga"):
+        return "FPGA"
     if name == "cpu" or name.startswith("local-"):
         return "CPU"
     if "remote" in caps:
@@ -150,7 +156,7 @@ def watch_board(board, spec, inputs, width: int, feed: "Feed", job: int = 0) -> 
     orig_join, orig_take, orig_finish, orig_fail = board.join, board.take, board.finish, board.fail
     tiles = board.left
 
-    feed.emit(event("job", job=job, tiles=tiles, state="running"))
+    feed.emit(event("job_submitted", job=job, tiles=tiles, state="running"))
 
     def join(lane, state, why=""):
         orig_join(lane, state, why)
@@ -160,7 +166,7 @@ def watch_board(board, spec, inputs, width: int, feed: "Feed", job: int = 0) -> 
     def take(lane):
         lease = orig_take(lane)
         if lease is not None:
-            feed.emit(event("lease", node=lane.target.name, backend=backend_kind(lane.target),
+            feed.emit(event("tile_dispatched", node=lane.target.name, backend=backend_kind(lane.target),
                             first=lease.first, last=lease.last, tiles=lease.last - lease.first,
                             copy=lease.copy, job=job))
         return lease
@@ -172,8 +178,10 @@ def watch_board(board, spec, inputs, width: int, feed: "Feed", job: int = 0) -> 
             return  # another copy answered first
         verdict = witness_lease(spec, inputs, width, lease.first, lease.last, parts)
         n = lease.last - lease.first
-        feed.emit(event("tile", node=lease.lane.target.name, backend=backend_kind(lease.lane.target),
+        feed.emit(event("tile_done", node=lease.lane.target.name, backend=backend_kind(lease.lane.target),
                         first=lease.first, last=lease.last, tiles=n, took_s=took, witness=verdict, job=job))
+        feed.emit(event("witness_verdict", node=lease.lane.target.name, backend=backend_kind(lease.lane.target),
+                        first=lease.first, last=lease.last, witness=verdict, job=job))
 
     def fail(lease, why, retryable):
         was = lease.lane.state
@@ -187,9 +195,66 @@ def watch_board(board, spec, inputs, width: int, feed: "Feed", job: int = 0) -> 
     board.join, board.take, board.finish, board.fail = join, take, finish, fail
 
 
+def watch_jit(jit, feed: "Feed") -> None:
+    """Emit compile_start / compile_end around a cache miss. Hits stay silent."""
+    from .jit import key_of
+
+    orig = jit.compile
+
+    def compile(g, b):
+        if b.name == "oracle":
+            return orig(g, b)
+        kind = backend_kind(b)
+        entry = jit.entries.get(key_of(g, b))
+        miss = entry is None or entry.art is None
+        if miss:
+            feed.emit(event("compile_start", node=b.name, backend=kind, hash=g.hash[:12]))
+        try:
+            art, hit = orig(g, b)
+        except Exception as e:
+            if miss:
+                feed.emit(event("compile_end", node=b.name, backend=kind, hash=g.hash[:12], ok=False, why=str(e)[:200]))
+            raise
+        if miss:
+            feed.emit(event("compile_end", node=b.name, backend=kind, hash=g.hash[:12], ok=True,
+                            cached=hit, compile_s=0.0 if hit else getattr(art, "compile_s", 0.0)))
+        return art, hit
+
+    jit.compile = compile
+
+
+def watch_remote(backend, feed: "Feed") -> None:
+    """A remote worker compiles on its own machine. The first lease of a graph is that compile."""
+    orig = backend.run_lease
+    seen: set[str] = set()
+
+    def run_lease(graphs, *args, **kwargs):
+        fresh = [g.hash for g in graphs.values() if g.hash not in seen]
+        kind = backend_kind(backend)
+        if fresh:
+            feed.emit(event("compile_start", node=backend.name, backend=kind, hash=fresh[0][:12], remote=True))
+        try:
+            out = orig(graphs, *args, **kwargs)
+        except Exception as e:
+            if fresh:
+                feed.emit(event("compile_end", node=backend.name, backend=kind, hash=fresh[0][:12],
+                                ok=False, remote=True, why=str(e)[:200]))
+            raise
+        if fresh:
+            seen.update(fresh)
+            feed.emit(event("compile_end", node=backend.name, backend=kind, hash=fresh[0][:12], ok=True, remote=True))
+        return out
+
+    backend.run_lease = run_lease
+
+
 def attach(cluster, feed: "Feed") -> Callable:
     """Point `cluster.observe` at this feed. Returns the hook, for tests."""
     job = {"n": 0}
+    watch_jit(cluster.rt.jit, feed)
+    for b in cluster.rt.router.backends.values():
+        if hasattr(b, "run_lease"):
+            watch_remote(b, feed)
 
     def hook(board, spec, inputs, width):
         job["n"] += 1
@@ -204,14 +269,14 @@ def attach(cluster, feed: "Feed") -> Callable:
 
 def empty() -> dict:
     return {"job": 0, "job_state": "idle", "tiles": 0, "done": 0, "grid": [], "nodes": {},
-            "order": [], "recent": [], "t0": None}
+            "order": [], "recent": [], "compiles": [], "t0": None, "trust": ""}
 
 
 def _node(state: dict, name: str, backend: str = "") -> dict:
     nodes = state["nodes"]
     if name not in nodes:
         nodes[name] = {"name": name, "backend": backend or "?", "status": "idle", "tiles": 0, "leases": 0,
-                       "witness_pass": 0, "witness_fail": 0, "busy": 0, "history": [], "why": ""}
+                       "witness_pass": 0, "witness_fail": 0, "busy": 0, "history": [], "why": "", "compiling": False}
         state["order"].append(name)
     elif backend:
         nodes[name]["backend"] = backend
@@ -222,22 +287,29 @@ def apply(state: dict, ev: dict) -> dict:
     """One event, a new state. `state` is not mutated."""
     s = {"job": state["job"], "job_state": state["job_state"], "tiles": state["tiles"], "done": state["done"],
          "grid": list(state["grid"]), "nodes": {k: {**v, "history": list(v["history"])} for k, v in state["nodes"].items()},
-         "order": list(state["order"]), "recent": list(state["recent"]), "t0": state["t0"]}
+         "order": list(state["order"]), "recent": list(state["recent"]), "compiles": list(state.get("compiles", [])),
+         "t0": state["t0"], "trust": state.get("trust", "")}
     kind, t = ev["kind"], ev["t"]
     if s["t0"] is None:
         s["t0"] = t
-    if kind == "job":
-        s["job"], s["job_state"] = ev.get("job", s["job"] + 1), ev.get("state", "running")
+    if kind in ("job", "job_submitted"):
+        s["job"] = ev.get("job", s["job"] + 1)
+        s["job_state"] = "running" if kind == "job_submitted" else ev.get("state", "running")
+        if kind == "job" and ev.get("trust"):
+            s["trust"] = ev["trust"]
         if s["job_state"] == "running":
             s["tiles"], s["done"] = int(ev.get("tiles") or 0), 0
             s["grid"] = [None] * s["tiles"]
+            s["trust"] = ""
             for n in s["nodes"].values():
                 n["busy"] = 0
+                n["compiling"] = False
                 if n["status"] not in ("gone", "lost"):
                     n["status"] = "ready"
         else:
             for n in s["nodes"].values():
                 n["busy"] = 0
+                n["compiling"] = False
                 if n["status"] == "working":
                     n["status"] = "ready"
     elif kind in ("join", "seen"):
@@ -247,28 +319,46 @@ def apply(state: dict, ev: dict) -> dict:
     elif kind == "lost":
         n = _node(s, ev["node"], ev.get("backend", ""))
         n["status"], n["busy"], n["why"] = "lost", 0, ev.get("why") or ""
-    elif kind == "lease":
+    elif kind in ("lease", "tile_dispatched"):
         n = _node(s, ev["node"], ev.get("backend", ""))
         n["leases"] += 1
         n["busy"] += 1
         n["status"] = "working"
+    elif kind == "compile_start":
+        n = _node(s, ev["node"], ev.get("backend", ""))
+        n["compiling"] = True
+        n["status"] = "working"
+    elif kind == "compile_end":
+        n = _node(s, ev["node"], ev.get("backend", ""))
+        n["compiling"] = False
+        if ev.get("ok") is False:
+            n["why"] = ev.get("why") or ""
+        if n["busy"] == 0 and n["status"] == "working":
+            n["status"] = "ready"
+    elif kind == "witness_verdict":
+        n = _node(s, ev["node"], ev.get("backend", ""))
+        if ev.get("witness") == "pass":
+            n["witness_pass"] += 1
+        elif ev.get("witness") == "fail":
+            n["witness_fail"] += 1
     elif kind == "fail":
         n = _node(s, ev["node"], ev.get("backend", ""))
         n["busy"] = max(0, n["busy"] - 1)
         n["why"] = ev.get("why") or ""
         if n["busy"] == 0 and n["status"] == "working":
             n["status"] = "ready"
-    elif kind == "tile":
+    elif kind in ("tile", "tile_done"):
         n = _node(s, ev["node"], ev.get("backend", ""))
         tiles = int(ev.get("tiles") or (ev["last"] - ev["first"]))
         n["tiles"] += tiles
         n["busy"] = max(0, n["busy"] - 1)
         n["history"].append((t, n["tiles"]))
         n["history"] = n["history"][-64:]
-        if ev.get("witness") == "pass":
-            n["witness_pass"] += 1
-        elif ev.get("witness") == "fail":
-            n["witness_fail"] += 1
+        if kind == "tile":
+            if ev.get("witness") == "pass":
+                n["witness_pass"] += 1
+            elif ev.get("witness") == "fail":
+                n["witness_fail"] += 1
         if n["busy"] == 0 and n["status"] == "working":
             n["status"] = "ready"
         first, last = int(ev["first"]), int(ev["last"])
@@ -278,6 +368,8 @@ def apply(state: dict, ev: dict) -> dict:
                     s["grid"][i] = ev["node"]
                     s["done"] += 1
     s["recent"] = (s["recent"] + [ev])[-KEEP:]
+    if kind in ("compile_start", "compile_end"):
+        s["compiles"] = (s["compiles"] + [ev])[-16:]
     return s
 
 
@@ -309,13 +401,14 @@ def snapshot(state: dict, now: float) -> dict:
             "jobs_per_s": round(rate(hist, now), 3),
             "witness_pass": n["witness_pass"], "witness_fail": n["witness_fail"],
             "witness_rate": pass_rate(n["witness_pass"], n["witness_fail"]),
-            "spark": spark, "color": color_of(name, names),
+            "spark": spark, "color": color_of(name, names), "compiling": bool(n.get("compiling")),
         })
     return {
         "job": state["job"], "job_state": state["job_state"], "tiles": state["tiles"], "done": state["done"],
         "grid": list(state["grid"]), "nodes": nodes, "order": names,
         "progress": 0.0 if not state["tiles"] else state["done"] / state["tiles"],
-        "recent": state["recent"][-40:], "now": now,
+        "recent": state["recent"][-120:], "compiles": list(state.get("compiles", [])),
+        "now": now, "trust": state.get("trust", ""),
         "colors": {name: color_of(name, names) for name in names},
     }
 

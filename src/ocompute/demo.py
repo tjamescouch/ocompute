@@ -121,7 +121,7 @@ def watch_ps5(feed: Feed, coord: PS5CoordinatorServer, stop: threading.Event) ->
             data = rng.integers(0, 1000, 64).tolist()
             stage = IRStage("demo", "gf_p_mac", "gf_p", {"p": 2147483647, "scale": 3, "bias": 1}, True)
             t0 = time.perf_counter()
-            feed.emit(observe.event("lease", node=name, backend="PS5", first=0, last=1, tiles=1, job=0))
+            feed.emit(observe.event("tile_dispatched", node=name, backend="PS5", first=0, last=1, tiles=1, job=0))
             try:
                 got, *_ = coord.dispatch_shard(stage, data, timeout_s=8)
                 want = expected_shard_result(stage.op, stage.params, data)
@@ -129,8 +129,10 @@ def watch_ps5(feed: Feed, coord: PS5CoordinatorServer, stop: threading.Event) ->
             except Exception as e:
                 feed.emit(observe.event("fail", node=name, backend="PS5", first=0, last=1, why=str(e)[:200]))
                 continue
-            feed.emit(observe.event("tile", node=name, backend="PS5", first=0, last=1, tiles=1,
+            feed.emit(observe.event("tile_done", node=name, backend="PS5", first=0, last=1, tiles=1,
                                     took_s=time.perf_counter() - t0, witness=verdict, job=0))
+            feed.emit(observe.event("witness_verdict", node=name, backend="PS5", first=0, last=1,
+                                    witness=verdict, job=0))
         for name in list(seen):
             if not any(f"ps5-{wid[:8]}" == name for wid in workers):
                 feed.emit(observe.event("lost", node=name, backend="PS5", status="lost", why="no heartbeat"))
@@ -170,7 +172,7 @@ def run_jobs(rt: Runtime, feed: Feed, names: list[str], size: int, jobs: int, pa
         try:
             w = f(re, im)
             checked = w.verify()
-            feed.emit(observe.event("job", job=n, tiles=feed.state["tiles"], state="done"))
+            feed.emit(observe.event("job", job=n, tiles=feed.state["tiles"], state="done", trust=checked.trust))
             snap = feed.snap()
             print(f"job {n}: {checked.trust}, {snap['done']}/{snap['tiles']} tiles, "
                   + ", ".join(f"{x['name']} {x['tiles']}" for x in snap["nodes"] if x["tiles"]))
@@ -199,7 +201,7 @@ def start_ui(observe: str, host: str, port: int) -> subprocess.Popen:
     proc = subprocess.Popen(
         [sys.executable, "-m", "ocompute_ui", "--observe", observe, "--host", host, "--port", str(port)],
         env=ui_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 20
     heard = b""
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -235,6 +237,10 @@ def parse(argv=None):
 def main(argv=None) -> int:
     a = parse(argv)
     feed = Feed()
+    watching = a.dashboard or a.observe
+    server = ObserveServer(feed, a.host, a.observe_port) if watching else None
+    observe_url = server.start() if server else ""
+    ui = start_ui(server.loopback, a.host, a.port) if a.dashboard else None
     sims, sim_nodes = start_simulators(a.simulate) if a.simulate else ([], [])
     node_text = [x for x in (a.nodes.split(",") if a.nodes else []) if x.strip()] + sim_nodes
     backends = local_backends()
@@ -250,10 +256,6 @@ def main(argv=None) -> int:
     names = [b.name for b in backends + remotes]
     announce(feed, backends + remotes)
 
-    watching = a.dashboard or a.observe
-    server = ObserveServer(feed, a.host, a.observe_port) if watching else None
-    observe_url = server.start() if server else ""
-    ui = start_ui(server.loopback, a.host, a.port) if a.dashboard else None
     shown = socket.gethostname() if a.host in ("0.0.0.0", "::") else a.host
     url = f"http://{shown}:{a.port}/" if ui else ""
     loopback = f"http://127.0.0.1:{a.port}/" if ui else ""

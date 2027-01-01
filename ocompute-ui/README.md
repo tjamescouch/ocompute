@@ -10,7 +10,9 @@ It reads one HTTP interface on a running coordinator:
 | `GET /events` | the same snapshots as Server-Sent Events |
 | `GET /schema` | field names of a snapshot |
 
-A snapshot has `job`, `job_state`, `tiles`, `done`, `grid`, `nodes`, `order`, `progress`, `recent`, `now` and `colors`. Each node has `name`, `backend`, `status`, `why`, `tiles`, `leases`, `busy`, `jobs_per_s`, `witness_pass`, `witness_fail`, `witness_rate`, `spark` and `color`.
+A snapshot has `job`, `job_state`, `tiles`, `done`, `grid`, `nodes`, `order`, `progress`, `recent`, `compiles`, `now`, `colors` and `trust`. Each node has `name`, `backend`, `status`, `why`, `tiles`, `leases`, `busy`, `jobs_per_s`, `witness_pass`, `witness_fail`, `witness_rate`, `spark`, `color` and `compiling`. `recent` carries `job_submitted`, `tile_dispatched`, `compile_start`, `compile_end`, `tile_done` and `witness_verdict`. `compiles` keeps the latest compile events after `recent` has moved on.
+
+The page draws those events on a canvas: a job arrives, tiles fly out to each node lane, a compile is marked JIT, tiles return, and each Witness verdict is marked pass or fail.
 
 ## Run
 
