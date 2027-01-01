@@ -146,11 +146,55 @@ def serve(fin, fout, rt: Runtime) -> None:
             reply({"ok": False, "error": f"{type(e).__name__}: {e}"[:2000], "retryable": bool(getattr(e, "retryable", False))})
 
 
+def _lan_client(ip: str) -> bool:
+    from .backends.remote import is_lan
+
+    return ip in ("127.0.0.1", "::1") or is_lan(ip)
+
+
+def listen(bind: str) -> None:
+    """Serve the worker protocol on TCP. Only this machine and the LAN may connect."""
+    import socket
+
+    host, _, port_s = bind.rpartition(":")
+    host, port = (host or "0.0.0.0").strip("[]"), int(port_s)
+    thermal.PAUSE_S = min(thermal.PAUSE_S, PAUSE_S)
+    rt = _local_runtime()
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    sock.listen(8)
+    bound = sock.getsockname()
+    print(f"listening {bound[0]}:{bound[1]}", file=sys.stderr, flush=True)
+    try:
+        while True:
+            conn, addr = sock.accept()
+            if not _lan_client(addr[0]):
+                conn.close()
+                continue
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                serve(conn.makefile("rb"), conn.makefile("wb"), rt)
+            except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+                pass
+            finally:
+                conn.close()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sock.close()
+        rt.close()
+
+
 def main() -> None:
     # Keep the stream clean: anything a library prints goes to stderr.
+    thermal.PAUSE_S = min(thermal.PAUSE_S, PAUSE_S)
+    if len(sys.argv) >= 2 and sys.argv[1] == "--listen":
+        if len(sys.argv) != 3:
+            raise SystemExit("usage: python3 -m ocompute.worker --listen host:port")
+        return listen(sys.argv[2])
     out = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)
-    thermal.PAUSE_S = min(thermal.PAUSE_S, PAUSE_S)
     rt = _local_runtime()
     try:
         serve(sys.stdin.buffer, out, rt)

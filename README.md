@@ -146,6 +146,8 @@ the same to the last bit whichever machines of one kind took part. [examples/clu
 On an M3 Ultra, 4 one-core workers drew a Mandelbrot set 2.7 times as fast as one, and 16 did it 5.3 times as fast (998 ms to 190 ms). Programs whose
 parts must exchange data as they go run whole, on one machine.
 
+**Fleet dashboard.** `python3 -m ocompute.demo --dashboard` runs a live Mandelbrot over this machine's CPU and Metal, serves a dashboard, and takes more machines as `--nodes host:port,...`. On each other machine, `python3 -m ocompute.worker --listen 0.0.0.0:7420`. `--simulate 3` starts local TCP workers when no other machine is at hand.
+
 **LAN.** `for n in oc.lan_nodes(): oc.runtime().register(n)` adds each machine in Command Center's registry
 as `lan-<name>`, over SSH with its pinned host keys, and `cluster` then uses it. `ocompute` must be installed there, at this version.
 
