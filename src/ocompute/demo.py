@@ -239,10 +239,16 @@ def main(argv=None) -> int:
     a = parse(argv)
     feed = Feed()
     watching = a.dashboard or a.observe
+    # Start child processes before any server thread. On macOS, fork after a
+    # thread has started can leave the child stuck before exec.
+    sims, sim_nodes = start_simulators(a.simulate) if a.simulate else ([], [])
+    ui = None
+    if a.dashboard and a.observe_port:
+        ui = start_ui(f"http://127.0.0.1:{a.observe_port}", a.host, a.port)
     server = ObserveServer(feed, a.host, a.observe_port) if watching else None
     observe_url = server.start() if server else ""
-    ui = start_ui(server.loopback, a.host, a.port) if a.dashboard else None
-    sims, sim_nodes = start_simulators(a.simulate) if a.simulate else ([], [])
+    if a.dashboard and ui is None:
+        ui = start_ui(server.loopback, a.host, a.port)
     node_text = [x for x in (a.nodes.split(",") if a.nodes else []) if x.strip()] + sim_nodes
     backends = local_backends()
     remotes = []
