@@ -8,6 +8,7 @@ import argparse
 import errno
 import http.server
 import pathlib
+import socketserver
 import sys
 import threading
 import urllib.error
@@ -23,6 +24,13 @@ FILES = {
 }
 CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'"
 PROXIED = frozenset({"/state", "/events", "/schema"})
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind calls getfqdn, which can stall on a bad reverse lookup.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def observe_url(base: str, path: str) -> str:
@@ -105,7 +113,7 @@ class UiServer:
                     return
 
         try:
-            self.httpd = http.server.ThreadingHTTPServer((self.host, self.port), H)
+            self.httpd = _Server((self.host, self.port), H)
         except OSError as e:
             if e.errno != errno.EADDRINUSE:
                 raise

@@ -15,11 +15,19 @@ from __future__ import annotations
 import errno
 import http.server
 import json
+import socketserver
 import threading
 
 from .observe import SCHEMA, Feed
 
 CSP = "default-src 'none'; connect-src 'self'"
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind calls getfqdn, which can stall on a bad reverse lookup.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class ObserveServer:
@@ -90,7 +98,7 @@ class ObserveServer:
                     return
 
         try:
-            self.httpd = http.server.ThreadingHTTPServer((self.host, self.port), H)
+            self.httpd = _Server((self.host, self.port), H)
         except OSError as e:
             if e.errno != errno.EADDRINUSE:
                 raise
