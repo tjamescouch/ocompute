@@ -6,11 +6,15 @@
 
 The coordinator always includes this machine's CPU, and Metal when it is there.
 `--simulate N` starts N local TCP workers, for a machine with no LAN peers.
+`--dashboard` serves observation JSON and starts ocompute-ui, which draws the page.
+`--observe` serves only the JSON interface.
 """
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
+import pathlib
 import socket
 import subprocess
 import sys
@@ -27,8 +31,8 @@ from .backends.cuda import CudaBackend
 from .backends.metal import MetalBackend
 from .backends.oracle import OracleBackend
 from .backends.remote import TcpBackend, parse_node
-from .fleet import FleetServer
 from .observe import Feed, backend_kind
+from .observe_http import ObserveServer
 from .ps5_node import IRStage, PS5CoordinatorServer, expected_shard_result
 from .runtime import Runtime
 
@@ -179,13 +183,45 @@ def run_jobs(rt: Runtime, feed: Feed, names: list[str], size: int, jobs: int, pa
             stop.wait(pause)
 
 
+def ui_env() -> dict[str, str]:
+    """Environment that can import ocompute_ui, from an install or this checkout."""
+    env = {**os.environ}
+    if importlib.util.find_spec("ocompute_ui") is not None:
+        return env
+    src = pathlib.Path(__file__).resolve().parents[2] / "ocompute-ui" / "src"
+    if not (src / "ocompute_ui" / "__main__.py").is_file():
+        raise RuntimeError("ocompute-ui is not installed. From this checkout: pip install -e ./ocompute-ui")
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(src), env.get("PYTHONPATH")]))
+    return env
+
+
+def start_ui(observe: str, host: str, port: int) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "ocompute_ui", "--observe", observe, "--host", host, "--port", str(port)],
+        env=ui_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 8
+    heard = b""
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+            raise RuntimeError(f"dashboard UI exited: {err[-400:]}")
+        line = proc.stderr.readline()
+        heard += line
+        if b"listening" in line:
+            return proc
+    proc.kill()
+    raise RuntimeError(f"dashboard UI did not start: {heard.decode(errors='replace')[-400:]}")
+
+
 def parse(argv=None):
     ap = argparse.ArgumentParser(prog="python -m ocompute.demo", description=__doc__.split("\n")[0])
-    ap.add_argument("--dashboard", action="store_true", help="serve the fleet dashboard")
+    ap.add_argument("--dashboard", action="store_true", help="serve observation JSON and start the fleet dashboard")
+    ap.add_argument("--observe", action="store_true", help="serve the observation JSON interface")
     ap.add_argument("--nodes", default="", help="comma-separated host:port workers")
     ap.add_argument("--simulate", type=int, default=0, help="start this many local TCP workers")
     ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=7421)
+    ap.add_argument("--port", type=int, default=7421, help="dashboard port")
+    ap.add_argument("--observe-port", type=int, default=7422, help="observation JSON port")
     ap.add_argument("--size", type=int, default=384)
     ap.add_argument("--jobs", type=int, default=0, help="stop after this many jobs; 0 means keep going")
     ap.add_argument("--pause", type=float, default=0.4)
@@ -214,8 +250,13 @@ def main(argv=None) -> int:
     names = [b.name for b in backends + remotes]
     announce(feed, backends + remotes)
 
-    server = FleetServer(feed, a.host, a.port) if a.dashboard else None
-    url = server.start() if server else ""
+    watching = a.dashboard or a.observe
+    server = ObserveServer(feed, a.host, a.observe_port) if watching else None
+    observe_url = server.start() if server else ""
+    ui = start_ui(server.loopback, a.host, a.port) if a.dashboard else None
+    shown = socket.gethostname() if a.host in ("0.0.0.0", "::") else a.host
+    url = f"http://{shown}:{a.port}/" if ui else ""
+    loopback = f"http://127.0.0.1:{a.port}/" if ui else ""
     ps5 = None if a.no_ps5 else PS5CoordinatorServer(bind_host="0.0.0.0", port=a.ps5_port)
     ps5_url = ps5.start() if ps5 else ""
     ring = None
@@ -241,9 +282,12 @@ def main(argv=None) -> int:
 
     print("ocompute fleet demo")
     print("cluster targets:", ", ".join(names))
+    if observe_url:
+        print("observe:", observe_url)
+        print("observe (loopback):", server.loopback + "/")
     if url:
         print("dashboard:", url)
-        print("dashboard (loopback):", f"http://127.0.0.1:{server.httpd.server_address[1]}/")
+        print("dashboard (loopback):", loopback)
     if ps5_url:
         print("PS5 / browser worker:", ps5_url)
     if ring_url:
@@ -271,7 +315,11 @@ def main(argv=None) -> int:
         if a.jobs <= 0:
             stop.set()
         worker.join(2)
-        if server and (a.jobs <= 0 or not a.dashboard):
+        keep_ui = bool(ui and a.dashboard and a.jobs > 0 and not a.headless)
+        if ui and not keep_ui:
+            ui.kill()
+            ui.wait()
+        if server and not keep_ui:
             server.stop()
         if ps5:
             ps5.stop()
@@ -284,12 +332,14 @@ def main(argv=None) -> int:
         for p in sims:
             p.kill()
             p.wait()
-        if server and a.dashboard and a.jobs > 0 and not a.headless:
+        if keep_ui:
             print("dashboard still up; Ctrl-C to stop")
             try:
                 while True:
                     time.sleep(1)
             except KeyboardInterrupt:
+                ui.kill()
+                ui.wait()
                 server.stop()
     return 0
 

@@ -131,6 +131,7 @@ class _SockPipe:
         self.fin = self.fout = None
         self.answers: queue.Queue = queue.Queue()
         self.err = None
+        self.over = None  # says whether the job behind the current request has ended
         self.proc = None  # RemoteBackend.heat looks at pipe.proc
 
     def open(self):
@@ -156,26 +157,43 @@ class _SockPipe:
             answers.put(e)
         answers.put(None)
 
-    def ask(self, head: dict, arrays=(), timeout: float = 60.0):
-        self.open()
-        end = time.monotonic() + timeout
-        failed = []
+    @contextlib.contextmanager
+    def serving(self, over):
+        self.over = over
+        try:
+            yield
+        finally:
+            self.over = None
 
-        def send():
+    def ask(self, head: dict, arrays=(), timeout: float = 60.0):
+        """The worker's answer. Once `self.over()` says that nobody needs it, a worker
+        that stays silent for `GRACE_S` more is taken to be hung, and stopped."""
+        self.open()
+        over, end = self.over, time.monotonic() + timeout
+
+        def send():  # a stalled link must not hold the caller past its deadline
             try:
                 wire.write(self.fout, head, arrays)
-            except (OSError, ValueError) as e:
-                failed.append(e)
+            except (OSError, ValueError):
+                pass
 
         threading.Thread(target=send, daemon=True).start()
-        try:
-            got = self.answers.get(timeout=max(0.01, end - time.monotonic()))
-        except queue.Empty:
+        idle = False
+        while True:
+            left = max(0.01, end - time.monotonic())
+            try:
+                got = self.answers.get(timeout=left if idle or over is None else min(left, 0.25))
+                break
+            except queue.Empty:
+                if time.monotonic() >= end:
+                    self.close()
+                    raise BackendError("the worker was still silent after its job had ended" if idle else f"the worker did not answer in {timeout:.3g} s", retryable=True) from None
+            if not idle and over is not None and over():
+                idle, end = True, min(end, time.monotonic() + GRACE_S)
+        if got is None or isinstance(got, Exception):
+            said = self.said()
             self.close()
-            raise BackendError(f"the worker did not answer in {timeout:.3g} s", retryable=True) from None
-        if got is None or isinstance(got, Exception) or failed:
-            self.close()
-            raise BackendError(f"the worker stopped: {got or (failed[0] if failed else 'no message')}", retryable=True)
+            raise BackendError(f"the worker stopped: {got or said or 'no message'}", retryable=True)
         return got
 
     def said(self) -> str:
@@ -439,6 +457,7 @@ class TcpBackend(RemoteBackend):
         self._asking = False
         self.pipe, self.timeout, self.target = _SockPipe(host, port), timeout, target
         self._seen: tuple[float, Telemetry] | None = None
+        self._busy_until = 0.0
         self.address = (host, int(port))
 
 

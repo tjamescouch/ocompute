@@ -1,9 +1,11 @@
-"""The fleet event feed: wrapping a Board, and aggregating events with no I/O."""
+"""The fleet event feed: wrapping a Board, aggregating events, and the HTTP observation interface."""
 import json
+import pathlib
 import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 import numpy as np
@@ -13,9 +15,9 @@ from test_sharding import ShardToy
 import ocompute as oc
 from ocompute import observe
 from ocompute.backends.remote import TcpBackend, parse_node
-from ocompute.fleet import FleetServer
 from ocompute.ir import analyze_shards, i32
-from ocompute.observe import Feed, apply, empty, pass_rate, rate, snapshot, witness_lease
+from ocompute.observe import SCHEMA, Feed, apply, empty, pass_rate, rate, snapshot, witness_lease
+from ocompute.observe_http import ObserveServer
 from ocompute.runtime import Runtime
 
 
@@ -139,27 +141,91 @@ def test_tcp_worker_runs_a_graph():
         proc.wait()
 
 
-def test_fleet_serves_the_page_and_state():
+def test_snapshot_matches_the_public_schema():
     feed = Feed()
     feed.emit(observe.event("join", node="cpu", backend="CPU", status="ready"))
-    srv = FleetServer(feed, "127.0.0.1", 0)
+    snap = feed.snap()
+    for key in ("job", "job_state", "tiles", "done", "grid", "nodes", "order", "progress", "recent", "now", "colors"):
+        assert key in snap and key in SCHEMA
+    node = snap["nodes"][0]
+    for key in ("name", "backend", "status", "why", "tiles", "leases", "busy", "jobs_per_s",
+                "witness_pass", "witness_fail", "witness_rate", "spark", "color"):
+        assert key in node and f"node.{key}" in SCHEMA
+
+
+def test_observe_serves_state_and_schema_not_a_page():
+    feed = Feed()
+    feed.emit(observe.event("join", node="cpu", backend="CPU", status="ready"))
+    srv = ObserveServer(feed, "127.0.0.1", 0)
     url = srv.start()
     try:
         port = srv.httpd.server_address[1]
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r:
-            html = r.read().decode()
-        assert "ocompute fleet" in html and "fleet.js" in html
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/state", timeout=3) as r:
+            assert r.headers["Content-Type"].startswith("application/json")
             state = json.loads(r.read().decode())
         assert state["nodes"][0]["name"] == "cpu"
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/schema", timeout=3) as r:
+            schema = json.loads(r.read().decode())
+        assert schema["nodes"].startswith("list")
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3)
+        assert e.value.code == 404
         assert url.startswith("http://")
     finally:
         srv.stop()
 
 
+def test_core_package_has_no_fleet_ui():
+    root = pathlib.Path(oc.__file__).resolve().parent
+    assert not (root / "fleet.py").exists()
+    assert not (root / "web" / "fleet.html").exists()
+    assert not (root / "web" / "fleet.js").exists()
+    assert not (root / "web" / "fleet.css").exists()
+    text = (root / "demo.py").read_text()
+    assert "FleetServer" not in text and "fleet.html" not in text
+    assert "ObserveServer" in text
+
+
+def test_metal_probe_needs_no_apple_framework_on_linux():
+    from ocompute.backends.metal import MetalBackend
+    t = MetalBackend().probe()
+    if sys.platform != "darwin":
+        assert t.available is False
+        assert "MLX" in t.reason or "Metal" in t.reason or "not" in t.reason.lower()
+
+
 def test_demo_help():
     r = subprocess.run([sys.executable, "-m", "ocompute.demo", "--help"], capture_output=True, text=True)
-    assert r.returncode == 0 and "--dashboard" in r.stdout and "--nodes" in r.stdout
+    assert r.returncode == 0 and "--dashboard" in r.stdout and "--nodes" in r.stdout and "--observe" in r.stdout
+
+
+def test_demo_dashboard_serves_the_same_page_over_observe():
+    ui_port, observe_port = _free(), _free()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "ocompute.demo", "--dashboard", "--simulate", "1", "--headless",
+         "--jobs", "1", "--size", "64", "--no-ps5", "--no-ring", "--pause", "0",
+         "--port", str(ui_port), "--observe-port", str(observe_port)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        html = _wait_http(f"http://127.0.0.1:{ui_port}/", timeout=20)
+        assert "ocompute fleet" in html and "fleet.js" in html
+        state = _wait_state(f"http://127.0.0.1:{observe_port}/state", timeout=30)
+        assert state["nodes"], state
+        assert any(n["tiles"] > 0 for n in state["nodes"])
+        assert any(n["name"].startswith("node-") and n["tiles"] > 0 for n in state["nodes"])
+        assert all("witness_pass" in n and "witness_fail" in n for n in state["nodes"])
+        assert sum(n["witness_pass"] for n in state["nodes"]) > 0
+        with urllib.request.urlopen(f"http://127.0.0.1:{ui_port}/state", timeout=3) as r:
+            via_ui = json.loads(r.read().decode())
+        assert {n["name"] for n in via_ui["nodes"]} == {n["name"] for n in state["nodes"]}
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, err
+        assert "dashboard (loopback):" in out
+        assert f"http://127.0.0.1:{ui_port}/" in out
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def _free():
@@ -182,3 +248,32 @@ def _wait_listen(proc, timeout=8):
             return
     proc.kill()
     raise AssertionError(f"worker did not listen: {buf!r}")
+
+
+def _wait_http(url, timeout=20):
+    end = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < end:
+        try:
+            with urllib.request.urlopen(url, timeout=1) as r:
+                return r.read().decode()
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            last = e
+            time.sleep(0.1)
+    raise AssertionError(f"{url} did not answer: {last}")
+
+
+def _wait_state(url, timeout=30):
+    end = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < end:
+        try:
+            with urllib.request.urlopen(url, timeout=1) as r:
+                state = json.loads(r.read().decode())
+            if state.get("job_state") == "done" and state.get("nodes"):
+                return state
+            last = state
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, json.JSONDecodeError) as e:
+            last = e
+        time.sleep(0.2)
+    raise AssertionError(f"{url} did not finish a job: {last}")

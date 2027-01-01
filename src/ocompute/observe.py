@@ -4,6 +4,9 @@
 The watcher wraps `join`, `take`, `finish` and `fail`, then puts events on a Feed.
 Aggregation of those events is pure: `apply` and `snapshot` take a state and
 return a new one.
+
+A UI reads snapshots, not this module. `ocompute.observe_http.ObserveServer`
+serves them at `GET /state` and `GET /events`. `SCHEMA` names every field.
 """
 from __future__ import annotations
 
@@ -21,6 +24,34 @@ WINDOW_S = 4.0
 KEEP = 400
 PALETTE = ("#5eead4", "#60a5fa", "#f472b6", "#fbbf24", "#a78bfa", "#34d399", "#fb7185", "#38bdf8",
            "#c084fc", "#f97316", "#4ade80", "#e879f9")
+
+# Public snapshot: what GET /state returns. A UI may ignore fields it does not draw.
+SCHEMA = {
+    "job": "int, current job number, 0 before the first job",
+    "job_state": "idle | running | done | failed",
+    "tiles": "int, tiles in the current job",
+    "done": "int, tiles painted on the grid",
+    "grid": "list of node names or null, one per tile",
+    "nodes": "list of node cards, in join order",
+    "order": "list of node names",
+    "progress": "done / tiles, or 0",
+    "recent": "latest events, at most 40",
+    "now": "monotonic seconds of this snapshot",
+    "colors": "node name to CSS color",
+    "node.name": "str",
+    "node.backend": "Metal, CPU, PS5, CUDA, remote, browser, …",
+    "node.status": "idle | ready | working | lost | gone | reserve",
+    "node.why": "str, last reason, empty when none",
+    "node.tiles": "int, tiles this node finished",
+    "node.leases": "int",
+    "node.busy": "int, leases still out",
+    "node.jobs_per_s": "tiles finished per second over the last window",
+    "node.witness_pass": "int",
+    "node.witness_fail": "int",
+    "node.witness_rate": "pass / (pass + fail), or null",
+    "node.spark": "recent cumulative tile counts",
+    "node.color": "CSS color",
+}
 
 
 def backend_kind(target) -> str:
@@ -265,7 +296,7 @@ def pass_rate(ok: int, bad: int) -> float | None:
 
 
 def snapshot(state: dict, now: float) -> dict:
-    """Dashboard payload: cards, grid, rates. Pure."""
+    """Observation payload: cards, grid, rates. Pure. Fields are `SCHEMA`."""
     names = list(state["order"])
     nodes = []
     for name in names:
@@ -293,7 +324,7 @@ def snapshot(state: dict, now: float) -> dict:
 
 
 class Feed:
-    """Events in, snapshots out. HTTP and the cluster talk to this; aggregation does not."""
+    """Events in, snapshots out. The HTTP observer and the cluster talk to this; aggregation does not."""
 
     def __init__(self):
         self.lock = threading.Lock()
