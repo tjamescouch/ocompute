@@ -166,6 +166,8 @@ median of 9 whole calls:
 At 4096² the 4 workers were 3.4 times as fast as one, level with `cpu`. Speed across several machines has not been measured. Programs whose
 parts must exchange data as they go run whole, on one machine.
 
+**Fleet dashboard.** `python3 -m ocompute.demo --dashboard` runs a live Mandelbrot over this machine's CPU and Metal, serves a dashboard, and takes more machines as `--nodes host:port,...`. On each other machine, `python3 -m ocompute.worker --listen 0.0.0.0:7420`. `--simulate 3` starts local TCP workers when no other machine is at hand.
+
 **LAN.** `for n in oc.lan_nodes(): oc.runtime().register(n)` adds each machine in Command Center's registry
 as `lan-<name>`, over SSH with its pinned host keys, and `cluster` then uses it. `ocompute` must be installed there, at this version.
 

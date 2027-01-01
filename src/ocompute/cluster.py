@@ -305,6 +305,7 @@ class Cluster:
     def __init__(self, runtime):
         self.rt = runtime
         self.rates: collections.OrderedDict[tuple[str, str], dict[int, float]] = collections.OrderedDict()
+        self.observe = None  # optional callable(board, spec, inputs, width); see ocompute.observe
 
     @staticmethod
     def width(spec: ShardSpec, policy) -> int:
@@ -352,6 +353,8 @@ class Cluster:
         moved = sum(a.nbytes for a, ax in zip(arrays, axes) if ax is not None) + sum(o.size * o.dtype.storage.itemsize for o in graph.outputs) * tiles
         lanes = [Lane(b, dict(self.rates.get((b.name, graph.hash), {})), heat=governor(b.host, None if b.host == "local" else b.heat)) for b in targets]
         board = Board(tiles, lanes, max(1, int(MAX_LEASE_BYTES / max(1, moved / tiles))), policy.strict, join, float(policy.opt("heat_wait", 600.0)))
+        if observe := getattr(self, "observe", None):
+            observe(board, spec, inputs, width)  # a watcher at the edge; scheduling below is unchanged
         memo: dict[int, str] = {}
         guard = threading.Lock()
 

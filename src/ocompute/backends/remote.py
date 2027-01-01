@@ -120,6 +120,96 @@ class _Pipe:
             self.err = None
 
 
+class _SockPipe:
+    """A worker listening on a LAN address. Same ask/close contract as `_Pipe`."""
+
+    def __init__(self, host: str, port: int):
+        self.host, self.port = host, int(port)
+        self.command = [f"{host}:{port}"]
+        self.has: set[str] = set()
+        self.sock: socket.socket | None = None
+        self.fin = self.fout = None
+        self.answers: queue.Queue = queue.Queue()
+        self.err = None
+        self.proc = None  # RemoteBackend.heat looks at pipe.proc
+
+    def open(self):
+        if self.sock is not None:
+            return
+        self.close()
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=8)
+        except OSError as e:
+            raise BackendError(f"could not reach {self.host}:{self.port}: {e.strerror}", retryable=True) from None
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock, self.fin, self.fout = sock, sock.makefile("rb"), sock.makefile("wb")
+        self.answers, self.has = queue.Queue(), set()
+        self.proc = _SockProc(sock)
+        threading.Thread(target=self._listen, args=(self.fin, self.answers), daemon=True).start()
+
+    @staticmethod
+    def _listen(fin, answers):
+        try:
+            while (m := wire.read(fin)) is not None:
+                answers.put(m)
+        except (ValueError, OSError, KeyError) as e:
+            answers.put(e)
+        answers.put(None)
+
+    def ask(self, head: dict, arrays=(), timeout: float = 60.0):
+        self.open()
+        end = time.monotonic() + timeout
+        failed = []
+
+        def send():
+            try:
+                wire.write(self.fout, head, arrays)
+            except (OSError, ValueError) as e:
+                failed.append(e)
+
+        threading.Thread(target=send, daemon=True).start()
+        try:
+            got = self.answers.get(timeout=max(0.01, end - time.monotonic()))
+        except queue.Empty:
+            self.close()
+            raise BackendError(f"the worker did not answer in {timeout:.3g} s", retryable=True) from None
+        if got is None or isinstance(got, Exception) or failed:
+            self.close()
+            raise BackendError(f"the worker stopped: {got or (failed[0] if failed else 'no message')}", retryable=True)
+        return got
+
+    def said(self) -> str:
+        return ""
+
+    def close(self):
+        sock, self.sock, self.proc = self.sock, None, None
+        for f in (self.fin, self.fout):
+            if f:
+                try:
+                    f.close()
+                except OSError:
+                    pass
+        self.fin = self.fout = None
+        if sock:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+class _SockProc:
+    """Stand-in so heat checks can see whether the socket is still open."""
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+
+    def poll(self):
+        try:
+            return None if self.sock.fileno() >= 0 else 1
+        except OSError:
+            return 1
+
+
 class RemoteBackend(Backend):
     local = False
     capabilities = frozenset({"remote", "fp64", "exact"})  # the far router keeps the precision rules
@@ -319,6 +409,37 @@ class LanBackend(RemoteBackend):
         except (BackendError, KeyError, ValueError) as e:
             return Telemetry(False, str(e))
         return super().probe()
+
+
+def parse_node(text: str) -> tuple[str, int]:
+    """`host:port` for a listening worker. Host must be this machine or the LAN."""
+    host, _, port = text.strip().rpartition(":")
+    if not host or not port.isdigit() or not (1 <= int(port) <= 65535):
+        raise BackendError(f"{text!r} is not host:port")
+    host = host.strip("[]")
+    if host in ("localhost", "127.0.0.1", "::1") or is_lan(host):
+        return host, int(port)
+    try:
+        found = {r[4][0] for r in socket.getaddrinfo(host, int(port), type=socket.SOCK_STREAM)}
+    except OSError:
+        raise BackendError(f"{host} does not resolve", retryable=True) from None
+    if found and all(ip in ("127.0.0.1", "::1") or is_lan(ip) for ip in found):
+        return host, int(port)
+    raise BackendError(f"{host} is not a LAN address")
+
+
+class TcpBackend(RemoteBackend):
+    """A worker that listens, as `python3 -m ocompute.worker --listen host:port`."""
+
+    def __init__(self, name: str, host: str, port: int, timeout: float = 600.0, target: str | None = None):
+        Backend.__init__(self)
+        self.name = self.label = self.host = name
+        self._heat: tuple[int | None, str] = (None, "not heard from yet")
+        self._heard = float("-inf")
+        self._asking = False
+        self.pipe, self.timeout, self.target = _SockPipe(host, port), timeout, target
+        self._seen: tuple[float, Telemetry] | None = None
+        self.address = (host, int(port))
 
 
 def lan_nodes(registry: pathlib.Path | str = REGISTRY, python: str = "python3") -> list[LanBackend]:

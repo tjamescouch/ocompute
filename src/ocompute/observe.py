@@ -1,0 +1,319 @@
+"""A thin observer of cluster leases. Scheduling stays in `cluster`; this only watches.
+
+`Cluster.observe`, if set, is called with the job's Board before any lane starts.
+The watcher wraps `join`, `take`, `finish` and `fail`, then puts events on a Feed.
+Aggregation of those events is pure: `apply` and `snapshot` take a state and
+return a new one.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Callable
+
+import numpy as np
+
+from .cluster import cut
+from .interp import evaluate
+from .verify import _Rounding, compare
+
+WINDOW_S = 4.0
+KEEP = 400
+PALETTE = ("#5eead4", "#60a5fa", "#f472b6", "#fbbf24", "#a78bfa", "#34d399", "#fb7185", "#38bdf8",
+           "#c084fc", "#f97316", "#4ade80", "#e879f9")
+
+
+def backend_kind(target) -> str:
+    """A short backend name for a card: Metal, CPU, PS5, CUDA, remote, …"""
+    name = getattr(target, "name", str(target)).lower()
+    caps = getattr(target, "capabilities", frozenset())
+    if "ps5" in name or name.startswith("ps5"):
+        return "PS5"
+    if "metal" in caps or name == "metal":
+        return "Metal"
+    if "cuda" in caps or name == "cuda":
+        return "CUDA"
+    if name == "cpu" or name.startswith("local-"):
+        return "CPU"
+    if "remote" in caps:
+        return "remote"
+    if "webgpu" in caps or "browser" in name:
+        return "browser"
+    return getattr(target, "label", None) or name
+
+
+def color_of(name: str, names: list[str]) -> str:
+    try:
+        i = names.index(name)
+    except ValueError:
+        i = abs(hash(name))
+    return PALETTE[i % len(PALETTE)]
+
+
+def event(kind: str, t: float | None = None, **fields) -> dict:
+    return {"kind": kind, "t": time.monotonic() if t is None else t, **fields}
+
+
+# ---------------------------------------------------------------- witness of one lease
+
+
+def lease_span(width: int, first: int, last: int, extent: int) -> tuple[int, int]:
+    return first * width, min(extent, last * width)
+
+
+def lease_inputs(spec, inputs, start: int, stop: int) -> list[np.ndarray]:
+    arrays = [inputs[bd.index] if bd.kind == "input" else bd.data for bd in spec.bindings]
+    return [cut(a, bd.axis, start, stop) for a, bd in zip(arrays, spec.bindings)]
+
+
+def assemble_slots(parts, spec, start: int) -> list[np.ndarray]:
+    """Shard-graph outputs of one lease, from the `(offset, array)` pieces Board.finish sees."""
+    axis = spec.primary_axis
+    out = []
+    for slot in parts:
+        pieces = sorted(slot, key=lambda p: p[0])
+        arrays = [np.asarray(x) for _, x in pieces]
+        if len(arrays) == 1:
+            out.append(arrays[0])
+            continue
+        # Neighbouring tiles of a map sit along the shard axis; a folded reduce is one piece.
+        try:
+            out.append(np.concatenate(arrays, axis=axis if arrays[0].ndim > axis else 0))
+        except ValueError:
+            acc = arrays[0]
+            for a in arrays[1:]:
+                acc = acc + a
+            out.append(acc)
+    return out
+
+
+def witness_lease(spec, inputs, width: int, first: int, last: int, parts) -> str:
+    """`pass` if the numpy oracle agrees with this lease, else `fail`."""
+    start, stop = lease_span(width, first, last, spec.extent)
+    n = stop - start
+    if n < 1:
+        return "fail"
+    try:
+        g = spec.graph_for(n)
+        xs = lease_inputs(spec, inputs, start, stop)
+        want = evaluate(g, xs)
+        got = assemble_slots(parts, spec, start)
+        if len(got) != len(want):
+            return "fail"
+        rounding = _Rounding(g, xs)
+        for j, (a, b, o) in enumerate(zip(got, want, g.outputs)):
+            if a.shape != b.shape or a.dtype != b.dtype:
+                return "fail"
+            if compare(a, b, j, o, None, rounding)["wrong"]:
+                return "fail"
+        return "pass"
+    except Exception:
+        return "fail"
+
+
+# ---------------------------------------------------------------- wrap the board
+
+
+def watch_board(board, spec, inputs, width: int, feed: "Feed", job: int = 0) -> None:
+    """Observe one Board. Original methods still run; events are emitted after."""
+    orig_join, orig_take, orig_finish, orig_fail = board.join, board.take, board.finish, board.fail
+    tiles = board.left
+
+    feed.emit(event("job", job=job, tiles=tiles, state="running"))
+
+    def join(lane, state, why=""):
+        orig_join(lane, state, why)
+        kind = "lost" if state == "gone" else "join"
+        feed.emit(event(kind, node=lane.target.name, backend=backend_kind(lane.target), status=state, why=why, job=job))
+
+    def take(lane):
+        lease = orig_take(lane)
+        if lease is not None:
+            feed.emit(event("lease", node=lane.target.name, backend=backend_kind(lane.target),
+                            first=lease.first, last=lease.last, tiles=lease.last - lease.first,
+                            copy=lease.copy, job=job))
+        return lease
+
+    def finish(lease, parts, tallies, took):
+        before = lease.lane.leases
+        orig_finish(lease, parts, tallies, took)
+        if lease.lane.leases == before:
+            return  # another copy answered first
+        verdict = witness_lease(spec, inputs, width, lease.first, lease.last, parts)
+        n = lease.last - lease.first
+        feed.emit(event("tile", node=lease.lane.target.name, backend=backend_kind(lease.lane.target),
+                        first=lease.first, last=lease.last, tiles=n, took_s=took, witness=verdict, job=job))
+
+    def fail(lease, why, retryable):
+        was = lease.lane.state
+        orig_fail(lease, why, retryable)
+        feed.emit(event("fail", node=lease.lane.target.name, backend=backend_kind(lease.lane.target),
+                        first=lease.first, last=lease.last, why=why, job=job))
+        if lease.lane.state == "gone" and was != "gone":
+            feed.emit(event("lost", node=lease.lane.target.name, backend=backend_kind(lease.lane.target),
+                            status="gone", why=why, job=job))
+
+    board.join, board.take, board.finish, board.fail = join, take, finish, fail
+
+
+def attach(cluster, feed: "Feed") -> Callable:
+    """Point `cluster.observe` at this feed. Returns the hook, for tests."""
+    job = {"n": 0}
+
+    def hook(board, spec, inputs, width):
+        job["n"] += 1
+        watch_board(board, spec, inputs, width, feed, job["n"])
+
+    cluster.observe = hook
+    return hook
+
+
+# ---------------------------------------------------------------- pure aggregation
+
+
+def empty() -> dict:
+    return {"job": 0, "job_state": "idle", "tiles": 0, "done": 0, "grid": [], "nodes": {},
+            "order": [], "recent": [], "t0": None}
+
+
+def _node(state: dict, name: str, backend: str = "") -> dict:
+    nodes = state["nodes"]
+    if name not in nodes:
+        nodes[name] = {"name": name, "backend": backend or "?", "status": "idle", "tiles": 0, "leases": 0,
+                       "witness_pass": 0, "witness_fail": 0, "busy": 0, "history": [], "why": ""}
+        state["order"].append(name)
+    elif backend:
+        nodes[name]["backend"] = backend
+    return nodes[name]
+
+
+def apply(state: dict, ev: dict) -> dict:
+    """One event, a new state. `state` is not mutated."""
+    s = {"job": state["job"], "job_state": state["job_state"], "tiles": state["tiles"], "done": state["done"],
+         "grid": list(state["grid"]), "nodes": {k: {**v, "history": list(v["history"])} for k, v in state["nodes"].items()},
+         "order": list(state["order"]), "recent": list(state["recent"]), "t0": state["t0"]}
+    kind, t = ev["kind"], ev["t"]
+    if s["t0"] is None:
+        s["t0"] = t
+    if kind == "job":
+        s["job"], s["job_state"] = ev.get("job", s["job"] + 1), ev.get("state", "running")
+        if s["job_state"] == "running":
+            s["tiles"], s["done"] = int(ev.get("tiles") or 0), 0
+            s["grid"] = [None] * s["tiles"]
+            for n in s["nodes"].values():
+                n["busy"] = 0
+                if n["status"] not in ("gone", "lost"):
+                    n["status"] = "ready"
+        else:
+            for n in s["nodes"].values():
+                n["busy"] = 0
+                if n["status"] == "working":
+                    n["status"] = "ready"
+    elif kind in ("join", "seen"):
+        n = _node(s, ev["node"], ev.get("backend", ""))
+        n["status"] = ev.get("status") or "ready"
+        n["why"] = ev.get("why") or ""
+    elif kind == "lost":
+        n = _node(s, ev["node"], ev.get("backend", ""))
+        n["status"], n["busy"], n["why"] = "lost", 0, ev.get("why") or ""
+    elif kind == "lease":
+        n = _node(s, ev["node"], ev.get("backend", ""))
+        n["leases"] += 1
+        n["busy"] += 1
+        n["status"] = "working"
+    elif kind == "fail":
+        n = _node(s, ev["node"], ev.get("backend", ""))
+        n["busy"] = max(0, n["busy"] - 1)
+        n["why"] = ev.get("why") or ""
+        if n["busy"] == 0 and n["status"] == "working":
+            n["status"] = "ready"
+    elif kind == "tile":
+        n = _node(s, ev["node"], ev.get("backend", ""))
+        tiles = int(ev.get("tiles") or (ev["last"] - ev["first"]))
+        n["tiles"] += tiles
+        n["busy"] = max(0, n["busy"] - 1)
+        n["history"].append((t, n["tiles"]))
+        n["history"] = n["history"][-64:]
+        if ev.get("witness") == "pass":
+            n["witness_pass"] += 1
+        elif ev.get("witness") == "fail":
+            n["witness_fail"] += 1
+        if n["busy"] == 0 and n["status"] == "working":
+            n["status"] = "ready"
+        first, last = int(ev["first"]), int(ev["last"])
+        if s["grid"] and ev.get("job") == s["job"]:
+            for i in range(max(0, first), min(len(s["grid"]), last)):
+                if s["grid"][i] is None:
+                    s["grid"][i] = ev["node"]
+                    s["done"] += 1
+    s["recent"] = (s["recent"] + [ev])[-KEEP:]
+    return s
+
+
+def rate(history: list, now: float, window: float = WINDOW_S) -> float:
+    """Tiles a second over the last `window` seconds, from `(t, cumulative)` samples."""
+    recent = [(t, c) for t, c in history if now - t <= window]
+    if len(recent) < 2:
+        return 0.0
+    dt = recent[-1][0] - recent[0][0]
+    return (recent[-1][1] - recent[0][1]) / dt if dt > 0 else 0.0
+
+
+def pass_rate(ok: int, bad: int) -> float | None:
+    n = ok + bad
+    return None if n == 0 else ok / n
+
+
+def snapshot(state: dict, now: float) -> dict:
+    """Dashboard payload: cards, grid, rates. Pure."""
+    names = list(state["order"])
+    nodes = []
+    for name in names:
+        n = state["nodes"][name]
+        hist = n["history"]
+        spark = [c for _, c in hist[-32:]]
+        nodes.append({
+            "name": name, "backend": n["backend"], "status": n["status"], "why": n["why"],
+            "tiles": n["tiles"], "leases": n["leases"], "busy": n["busy"],
+            "jobs_per_s": round(rate(hist, now), 3),
+            "witness_pass": n["witness_pass"], "witness_fail": n["witness_fail"],
+            "witness_rate": pass_rate(n["witness_pass"], n["witness_fail"]),
+            "spark": spark, "color": color_of(name, names),
+        })
+    return {
+        "job": state["job"], "job_state": state["job_state"], "tiles": state["tiles"], "done": state["done"],
+        "grid": list(state["grid"]), "nodes": nodes, "order": names,
+        "progress": 0.0 if not state["tiles"] else state["done"] / state["tiles"],
+        "recent": state["recent"][-40:], "now": now,
+        "colors": {name: color_of(name, names) for name in names},
+    }
+
+
+# ---------------------------------------------------------------- feed (side effects)
+
+
+class Feed:
+    """Events in, snapshots out. HTTP and the cluster talk to this; aggregation does not."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state = empty()
+        self.seq = 0
+        self.cv = threading.Condition(self.lock)
+
+    def emit(self, ev: dict) -> dict:
+        with self.cv:
+            self.state = apply(self.state, ev)
+            self.seq += 1
+            self.cv.notify_all()
+            return self.state
+
+    def snap(self) -> dict:
+        with self.lock:
+            return snapshot(self.state, time.monotonic())
+
+    def wait(self, seq: int, timeout: float = 1.0) -> int:
+        with self.cv:
+            if self.seq == seq:
+                self.cv.wait(timeout)
+            return self.seq
