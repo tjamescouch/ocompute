@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>ocompute fleet</title>
+<link rel="stylesheet" href="/fleet.css">
+<main>
+  <header>
+    <div>
+      <h1>ocompute fleet</h1>
+      <p class="sub" id="about">Connecting…</p>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><b id="k-nodes">0</b><span>devices</span></div>
+      <div class="kpi"><b id="k-rate">0</b><span>tiles / s</span></div>
+      <div class="kpi"><b id="k-done">0</b><span>tiles done</span></div>
+      <div class="kpi"><b id="k-wit">–</b><span>witness pass</span></div>
+    </div>
+  </header>
+  <div class="bar" aria-hidden="true"><i id="progress"></i></div>
+  <section>
+    <h2>Devices</h2>
+    <div class="cards" id="cards"></div>
+  </section>
+  <section class="grid-wrap">
+    <h2>Tiles this run</h2>
+    <div class="grid" id="grid"></div>
+    <div class="legend" id="legend"></div>
+  </section>
+  <section class="feed">
+    <h2>Live feed</h2>
+    <ul id="feed"></ul>
+  </section>
+</main>
+<script src="/fleet.js"></script>
+</html>

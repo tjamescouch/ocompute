@@ -1,0 +1,19 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /agent/repos/ocompute
+configfile: pyproject.toml
+collecting ... collected 10 items
+
+tests/test_observe.py::test_apply_is_pure_and_paints_tiles_by_node PASSED [ 10%]
+tests/test_observe.py::test_lost_and_fail_and_rates PASSED               [ 20%]
+tests/test_observe.py::test_ps5_tiles_do_not_paint_the_cluster_grid PASSED [ 30%]
+tests/test_observe.py::test_witness_lease_passes_and_catches_a_bent_tile PASSED [ 40%]
+tests/test_observe.py::test_watch_board_emits_join_lease_and_tile PASSED [ 50%]
+tests/test_observe.py::test_a_bent_target_is_a_witness_fail PASSED       [ 60%]
+tests/test_observe.py::test_parse_node_accepts_lan_and_loopback_only PASSED [ 70%]
+tests/test_observe.py::test_tcp_worker_runs_a_graph PASSED               [ 80%]
+tests/test_observe.py::test_fleet_serves_the_page_and_state PASSED       [ 90%]
+tests/test_observe.py::test_demo_help PASSED                             [100%]
+
+============================== 10 passed in 8.82s ==============================

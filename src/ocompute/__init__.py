@@ -1,7 +1,7 @@
 """ocompute: say what to compute once; run it on whatever hardware fits."""
 from . import sel
 from .backends.base import Backend, BackendError
-from .backends.remote import CloudBackend, LanBackend, RemoteBackend, lan_nodes, local_workers
+from .backends.remote import CloudBackend, LanBackend, RemoteBackend, TcpBackend, lan_nodes, local_workers
 from .dual import Dual, derivative
 from .ir import (Graph, IRError, ShardSpec, analyze_shards, arg_reduce, binary, broadcast, cast, concat, const, contract, divide, dtype_of, equal, f16, f32,
                  f64, fixed, gf, i32, i64, iota, iterate, partition, reduce, reshape, roll, stack, take, trace, transpose, u1, u32, u64, unary, where)
