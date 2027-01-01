@@ -16,10 +16,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build unsigned ocompute.app
         run: |
+          set -x
           xcodebuild -version
           swift --version
           chmod +x apps/mac/scripts/bundle.sh apps/mac/scripts/make-dmg.sh
-          CONFIGURATION=release apps/mac/scripts/bundle.sh dist
+          CONFIGURATION=release apps/mac/scripts/bundle.sh "$GITHUB_WORKSPACE/dist"
           test -x dist/ocompute.app/Contents/MacOS/ocompute
           test -f dist/ocompute.app/Contents/Info.plist
           test -f dist/ocompute.app/Contents/Resources/site/ocompute/macd.py
@@ -41,7 +42,7 @@ jobs:
       - name: Package zip and dmg
         run: |
           ditto -c -k --keepParent dist/ocompute.app dist/ocompute.app.zip
-          apps/mac/scripts/make-dmg.sh dist
+          apps/mac/scripts/make-dmg.sh "$GITHUB_WORKSPACE/dist"
           ls -lh dist/ocompute.app.zip dist/ocompute.dmg
       - uses: actions/upload-artifact@v4
         with:

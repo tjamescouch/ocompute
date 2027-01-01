@@ -5,6 +5,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 MAC="$ROOT/apps/mac"
 DIST="${1:-$ROOT/dist}"
+if [[ "$DIST" != /* ]]; then
+  DIST="$ROOT/$DIST"
+fi
 CONFIG="${CONFIGURATION:-release}"
 
 cd "$MAC"

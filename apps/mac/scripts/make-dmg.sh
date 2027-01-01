@@ -4,6 +4,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 DIST="${1:-$ROOT/dist}"
+if [[ "$DIST" != /* ]]; then
+  DIST="$ROOT/$DIST"
+fi
 APP="$DIST/ocompute.app"
 DMG="$DIST/ocompute.dmg"
 STAGE="$DIST/dmg-stage"
